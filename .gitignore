@@ -1,0 +1,32 @@
+# Runtime gather outputs, audio cache, SQLite state, and JSONL telemetry
+data/
+
+# Local raw research snapshots (third-party transcripts, comments, tokens)
+docs/research/
+
+# Ephemeral browser/MCP debug artifacts
+.playwright-mcp/
+
+# Local machine overrides & secrets
+.claude/settings.local.json
+.env
+.env.*
+*.env
+
+# Python build/cache artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# SQLite transient journals
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# macOS metadata
+.DS_Store

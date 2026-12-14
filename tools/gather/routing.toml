@@ -1,0 +1,276 @@
+# Gather Routing & Adapter Policy
+#
+# How to iterate this policy:
+# 1. Channel chains (`fetch_chain`, `search_chain`) define ordered fallback
+#    adapters. Reorder adapters when an upstream tool degrades or improves.
+# 2. Rate limits (`min_interval_sec`, `max_interval_sec`, `circuit_breaker_cooldown_sec`)
+#    protect logged-in social accounts from risk-control bans.
+# 3. `[domain_overrides]` lets you pin a single host or subdomain to a custom
+#    fetch chain without altering the broader channel routing.
+# 4. All presets set `core = ["x", "github", "douyin"]` as the baseline (`douyin`
+#    may be skipped only on pure-English niche academic topics with explicit disclosure).
+
+[channels.web]
+# Generic web pages: start lightweight (Scrapling HTTP -> stdlib HTTP), escalate
+# to stealth browser / Firecrawl CLI, and hand off anti-bot pages to bsk.
+domains = []
+fetch_chain = ["scrapling_http", "http_basic", "scrapling_stealth", "firecrawl_cli", "bsk_handoff"]
+search_chain = ["firecrawl_cli"]
+
+[channels.github]
+# GitHub REST API handles repo metadata, issues, READMEs, and search cleanly;
+# raw/HTML adapters act as fallbacks when rate-limited or fetching non-API URLs.
+domains = ["github.com", "raw.githubusercontent.com", "gist.github.com"]
+fetch_chain = ["github_api", "http_basic", "scrapling_http"]
+search_chain = ["github_api"]
+
+[channels.arxiv]
+# Official free arXiv Atom API for latest preprints (/abs, /pdf, /html).
+domains = ["arxiv.org", "ar5iv.org", "ar5iv.labs.arxiv.org"]
+fetch_chain = ["arxiv", "scrapling_http", "http_basic"]
+search_chain = ["arxiv"]
+
+[channels.arxiv.rate_limit]
+# Polite spacing matching official arXiv API guidelines.
+min_interval_sec = 3
+max_interval_sec = 4
+circuit_breaker_cooldown_sec = 600
+
+[channels.openalex]
+# Official free OpenAlex REST API for peer-reviewed venues, citation counts, and OA PDFs.
+domains = ["openalex.org", "doi.org", "dx.doi.org"]
+fetch_chain = ["openalex", "scrapling_http", "http_basic"]
+search_chain = ["openalex"]
+
+[channels.academic]
+# Convenience channel for broad paper search (OpenAlex first for citations, then arXiv).
+domains = []
+fetch_chain = []
+search_chain = ["openalex", "arxiv"]
+
+[channels.media]
+# Open-license documentary/news image & video catalogs (commercial-safe filter by default).
+# Production polish (BGM, SFX, icons, AI-generated media) belongs to the `media-use` skill.
+domains = []
+fetch_chain = []
+search_chain = ["wikimedia", "nasa", "internet_archive", "pexels"]
+
+[channels.youtube]
+# yt-dlp extracts subtitles (.vtt/.srt), metadata, and search results.
+domains = ["youtube.com", "youtu.be"]
+fetch_chain = ["ytdlp"]
+search_chain = ["ytdlp"]
+
+[channels.bilibili]
+# Video/subtitle extraction prefers yt-dlp; search/comments use OpenCLI.
+domains = ["bilibili.com", "b23.tv"]
+fetch_chain = ["ytdlp", "opencli"]
+search_chain = ["opencli"]
+
+[channels.bilibili.rate_limit]
+min_interval_sec = 2
+max_interval_sec = 4
+circuit_breaker_cooldown_sec = 900
+
+[channels.xiaohongshu]
+# Logged-in Chrome session via OpenCLI; bsk_handoff handles CAPTCHA/QR challenges.
+domains = ["xiaohongshu.com", "xhslink.com", "rednote.com"]
+fetch_chain = ["opencli", "bsk_handoff"]
+search_chain = ["opencli"]
+
+[channels.xiaohongshu.rate_limit]
+min_interval_sec = 4
+max_interval_sec = 9
+circuit_breaker_cooldown_sec = 1800
+
+[channels.zhihu]
+# OpenCLI first for authenticated answers/articles, then stealth Scrapling / bsk.
+domains = ["zhihu.com"]
+fetch_chain = ["opencli", "scrapling_stealth", "bsk_handoff"]
+search_chain = ["opencli"]
+
+[channels.zhihu.rate_limit]
+min_interval_sec = 2
+max_interval_sec = 5
+circuit_breaker_cooldown_sec = 1200
+
+[channels.x]
+# X/Twitter requires authenticated session via OpenCLI; hand off login walls to bsk.
+domains = ["x.com", "twitter.com"]
+fetch_chain = ["opencli", "bsk_handoff"]
+search_chain = ["opencli"]
+
+[channels.x.rate_limit]
+min_interval_sec = 3
+max_interval_sec = 7
+circuit_breaker_cooldown_sec = 1800
+
+[channels.douyin]
+# OpenCLI reuses the logged-in browser session and succeeded 17/17 while douyin_dl
+# hit UPSTREAM_EMPTY/ARGUS_GATED 3/3 (2026-12-09 review).
+domains = ["douyin.com", "iesdouyin.com"]
+fetch_chain = ["opencli", "douyin_dl", "bsk_handoff"]
+search_chain = ["opencli", "douyin_dl"]
+
+[channels.douyin.rate_limit]
+min_interval_sec = 4
+max_interval_sec = 8
+circuit_breaker_cooldown_sec = 1800
+
+[domain_overrides]
+# Override specific hostnames or subdomains (matched case-insensitively with
+# exact host or `.domain` suffix boundary) ahead of channel routing:
+# OpenCLI does not support Zhihu zhuanlan articles; route straight to stealth browser.
+"zhuanlan.zhihu.com" = ["scrapling_stealth", "firecrawl_cli", "bsk_handoff"]
+# scrapling --ai-targeted returned EMPTY 5/5 on ai.google.dev while http_basic succeeded 5/5.
+"ai.google.dev" = ["http_basic", "scrapling_http", "scrapling_stealth", "firecrawl_cli", "bsk_handoff"]
+# github_api only parses repo/issue/PR URLs; skip bogus EMPTY attempts on raw files.
+"raw.githubusercontent.com" = ["http_basic", "scrapling_http"]
+
+[adapters.http_basic]
+timeout_sec = 20
+user_agent = "Mozilla/5.0 (compatible; gather/1.0)"
+fidelity = "low"
+
+[adapters.github_api]
+timeout_sec = 20
+fidelity = "high"
+
+[adapters.arxiv]
+timeout_sec = 20
+sort_by = "relevance"
+fidelity = "high"
+
+[adapters.openalex]
+timeout_sec = 20
+mailto = ""
+fidelity = "high"
+
+[adapters.wikimedia]
+timeout_sec = 20
+fidelity = "high"
+
+[adapters.nasa]
+timeout_sec = 20
+fidelity = "high"
+
+[adapters.internet_archive]
+timeout_sec = 20
+fidelity = "high"
+
+[adapters.pexels]
+timeout_sec = 20
+fidelity = "high"
+
+[adapters.media]
+# Asset streaming download caps (`gather asset`).
+timeout_sec = 60
+max_mb = 50
+
+[adapters.video]
+# Tiered multimodal video reading thresholds (editable without touching code):
+# <= short_max_sec: eligible for direct low-res video read when visual-heavy.
+# short_max_sec..medium_max_sec: text first (subtitles/ASR), then --clip START-END if needed.
+# > medium_max_sec: text only by default (guard blocks full --video unless --clip/--force-video).
+short_max_sec = 300
+medium_max_sec = 900
+max_height = 480
+max_mb = 50
+max_direct_videos_per_session = 2
+
+[adapters.scrapling]
+binary = "~/.local/bin/scrapling"
+fallback_binary = "scrapling"
+timeout_sec = 60
+impersonate = "chrome"
+pierce_shadow = false
+ai_targeted = true
+max_concurrency = 1
+disable_resources = true
+block_ads = true
+fidelity = "medium"
+
+[adapters.firecrawl_cli]
+binary = "npx"
+package = "firecrawl-cli@latest"
+timeout_sec = 60
+fidelity = "high"
+
+[adapters.opencli]
+binary = "opencli"
+timeout_sec = 90
+profile = "research"
+site_slots = "xiaohongshu:1:4000-9000,twitter:1:3000-7000,douyin:1:4000-8000"
+fidelity = "high"
+# Strict read-only allowlist enforced by the OpenCLI adapter.
+read_only_verbs = [
+  "search",
+  "note",
+  "comments",
+  "ranking",
+  "subtitle",
+  "summary",
+  "video",
+  "thread",
+  "article",
+  "bookmarks",
+  "question",
+  "answer-detail",
+  "user",
+  "feed",
+  "detail",
+  "profile",
+  "tweets",
+  "list-tweets",
+]
+
+[adapters.ytdlp]
+binary = "yt-dlp"
+timeout_sec = 120
+sub_langs = "zh-Hans,zh-CN,zh,ai-zh,en,en-orig"
+youtube_cookies = "~/tools/yt_cookies.txt"
+bilibili_cookies = "~/tools/bili_cookies.txt"
+fidelity = "high"
+
+[adapters.douyin_dl]
+binary = "douyin-dl"
+timeout_sec = 90
+fidelity = "high"
+
+[adapters.bsk]
+binary = "bsk"
+timeout_sec = 90
+# Optional: set here or via env var GATHER_BSK_BROWSER
+browser = ""
+fidelity = "medium"
+
+[adapters.asr]
+# Benchmarked 2026-12-07: default qwen = qwen-audio-3.1-asr-flash (~¥0.070/hr, CN+EN #1).
+timeout_sec = 180
+qwen_chunk_sec = 240
+qwen_workers = 4
+
+[review]
+# Emit `review_suggested` in stdout JSON when either threshold is reached (0 disables).
+remind_every_runs = 50
+remind_consecutive_issues = 3
+
+[presets.default]
+core = ["x", "github", "douyin"]
+optional = ["web", "bilibili", "xiaohongshu"]
+note = "General AI-adjacent query"
+
+[presets.tech-research]
+core = ["x", "github", "douyin"]
+optional = ["arxiv", "openalex", "web", "zhihu", "youtube"]
+note = "Architecture, frameworks, papers, API comparisons (douyin skippable on pure-EN niche academia with disclosure)"
+
+[presets.workflow-howto]
+core = ["x", "github", "douyin"]
+optional = ["bilibili", "xiaohongshu", "youtube", "web"]
+note = "Production pipelines & creative workflows (e.g., AI comic drama, 3D motion)"
+
+[presets.video-material]
+core = ["x", "github", "douyin"]
+optional = ["media", "youtube", "bilibili", "xiaohongshu"]
+note = "Video script sourcing, transcripts, audience comments, and verified open-license media"

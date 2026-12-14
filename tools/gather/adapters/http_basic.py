@@ -1,0 +1,349 @@
+"""Zero-install stdlib HTTP + HTML text extraction adapter."""
+
+from __future__ import annotations
+
+import re
+import time
+import urllib.error
+import urllib.request
+from html.parser import HTMLParser
+from typing import Any
+from urllib.parse import urlparse
+
+from tools.gather.adapters.base import AdapterResult, ErrorCode
+
+_SKIP_TAGS = frozenset({"script", "style", "nav", "noscript", "footer"})
+_BLOCK_TAGS = frozenset(
+    {
+        "address",
+        "article",
+        "aside",
+        "blockquote",
+        "br",
+        "dd",
+        "div",
+        "dl",
+        "dt",
+        "fieldset",
+        "figcaption",
+        "figure",
+        "form",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "header",
+        "hr",
+        "li",
+        "main",
+        "ol",
+        "p",
+        "pre",
+        "section",
+        "table",
+        "td",
+        "th",
+        "tr",
+        "ul",
+    }
+)
+_ANTIBOT_MARKERS = (
+    "just a moment...",
+    "cf-browser-verification",
+    "checking your browser",
+    "enable javascript and cookies to continue",
+)
+_PLAIN_MIME_TYPES = frozenset(
+    {
+        "text/plain",
+        "application/json",
+        "text/markdown",
+        "text/x-markdown",
+    }
+)
+_DEFAULT_USER_AGENT = "Mozilla/5.0 (compatible; gather/1.0)"
+_MIN_HTML_CHARS = 40
+
+
+class _ReadableHTMLParser(HTMLParser):
+    """Extract page title and readable body text while stripping noisy elements."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_stack: list[str] = []
+        self._in_title = False
+        self._title_parts: list[str] = []
+        self._body_parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        lower = tag.lower()
+        if lower in _SKIP_TAGS:
+            self._skip_stack.append(lower)
+            return
+        if self._skip_stack:
+            return
+        if lower == "title":
+            self._in_title = True
+        elif lower in _BLOCK_TAGS:
+            self._body_parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        lower = tag.lower()
+        if lower in self._skip_stack:
+            idx = len(self._skip_stack) - 1 - self._skip_stack[::-1].index(lower)
+            del self._skip_stack[idx:]
+            return
+        if self._skip_stack:
+            return
+        if lower == "title":
+            self._in_title = False
+        elif lower in _BLOCK_TAGS:
+            self._body_parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_stack or not data:
+            return
+        if self._in_title:
+            self._title_parts.append(data)
+        else:
+            self._body_parts.append(data)
+
+    def result(self) -> tuple[str, str]:
+        title = " ".join("".join(self._title_parts).split())
+        raw_body = "".join(self._body_parts)
+        lines = [re.sub(r"[ \t\r\f\v]+", " ", ln).strip() for ln in raw_body.splitlines()]
+        clean_lines: list[str] = []
+        prev_blank = True
+        for ln in lines:
+            if not ln:
+                if not prev_blank:
+                    clean_lines.append("")
+                prev_blank = True
+            else:
+                clean_lines.append(ln)
+                prev_blank = False
+        return title, "\n".join(clean_lines).strip()
+
+
+def html_to_text(html: str) -> tuple[str, str]:
+    """Strip noisy tags from HTML and return `(title, clean_text)`."""
+    parser = _ReadableHTMLParser()
+    parser.feed(html)
+    parser.close()
+    return parser.result()
+
+
+def _has_antibot_marker(text: str) -> bool:
+    lowered = text.lower()
+    return any(marker in lowered for marker in _ANTIBOT_MARKERS)
+
+
+def _decode_bytes(data: bytes, content_type: str) -> str:
+    match = re.search(r"charset=([^\s;\"']+)", content_type, flags=re.IGNORECASE)
+    encoding = match.group(1) if match else "utf-8"
+    try:
+        return data.decode(encoding, errors="replace")
+    except LookupError:
+        return data.decode("utf-8", errors="replace")
+
+
+def _is_plain_content_type(content_type: str) -> bool:
+    mime = content_type.split(";", 1)[0].strip().lower()
+    return mime in _PLAIN_MIME_TYPES or mime.endswith("+json")
+
+
+def _open_request(req: urllib.request.Request, timeout_sec: int, opener: Any) -> Any:
+    if opener is None:
+        return urllib.request.urlopen(req, timeout=timeout_sec)
+    if hasattr(opener, "open"):
+        return opener.open(req, timeout=timeout_sec)
+    return opener(req, timeout=timeout_sec)
+
+
+def _elapsed_ms(started_at: float) -> int:
+    return int((time.monotonic() - started_at) * 1000)
+
+
+def fetch(
+    url: str,
+    cfg: dict[str, Any],
+    opener: Any = None,
+    **opts: Any,
+) -> AdapterResult:
+    """Fetch a URL over stdlib HTTP and extract clean Markdown text."""
+    del opts
+    started_at = time.monotonic()
+    parsed = urlparse(url.strip())
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        return AdapterResult(
+            ok=False,
+            adapter="http_basic",
+            content="",
+            error_code=ErrorCode.EXEC_ERROR,
+            error_message=f"Unsupported URL scheme: {parsed.scheme or '<empty>'}",
+            duration_ms=_elapsed_ms(started_at),
+        )
+
+    timeout_sec = int(cfg.get("timeout_sec", 20))
+    user_agent = str(cfg.get("user_agent", _DEFAULT_USER_AGENT))
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": user_agent,
+            "Accept": (
+                "text/html,application/xhtml+xml,text/plain,"
+                "application/json,text/markdown;q=0.9,*/*;q=0.8"
+            ),
+        },
+    )
+
+    try:
+        with _open_request(req, timeout_sec, opener) as resp:
+            status = getattr(resp, "status", 200)
+            headers = getattr(resp, "headers", {}) or {}
+            content_type = str(headers.get("Content-Type", "text/html"))
+            final_url = str(resp.geturl()) if hasattr(resp, "geturl") else url
+            raw_bytes = resp.read()
+    except urllib.error.HTTPError as exc:
+        err_headers = getattr(exc, "headers", {}) or {}
+        err_ct = str(err_headers.get("Content-Type", "text/html"))
+        try:
+            err_body = _decode_bytes(exc.read(), err_ct)
+        except Exception:
+            err_body = ""
+        finally:
+            exc.close()
+
+        cf_mitigated = str(err_headers.get("cf-mitigated", "")).lower() == "challenge"
+        if exc.code in (403, 429) or (
+            exc.code == 503 and (cf_mitigated or _has_antibot_marker(err_body))
+        ):
+            code = ErrorCode.BLOCKED_ANTIBOT
+        else:
+            code = ErrorCode.EXEC_ERROR
+        return AdapterResult(
+            ok=False,
+            adapter="http_basic",
+            content="",
+            error_code=code,
+            error_message=f"HTTP {exc.code}: {exc.reason}",
+            duration_ms=_elapsed_ms(started_at),
+            meta={"status": exc.code, "url": url},
+        )
+    except TimeoutError as exc:
+        return AdapterResult(
+            ok=False,
+            adapter="http_basic",
+            content="",
+            error_code=ErrorCode.TIMEOUT,
+            error_message=str(exc) or "HTTP request timed out",
+            duration_ms=_elapsed_ms(started_at),
+            meta={"url": url},
+        )
+    except urllib.error.URLError as exc:
+        reason = exc.reason
+        if isinstance(reason, TimeoutError) or "timed out" in str(reason).lower():
+            code = ErrorCode.TIMEOUT
+        else:
+            code = ErrorCode.EXEC_ERROR
+        return AdapterResult(
+            ok=False,
+            adapter="http_basic",
+            content="",
+            error_code=code,
+            error_message=str(reason or exc),
+            duration_ms=_elapsed_ms(started_at),
+            meta={"url": url},
+        )
+    except Exception as exc:
+        return AdapterResult(
+            ok=False,
+            adapter="http_basic",
+            content="",
+            error_code=ErrorCode.EXEC_ERROR,
+            error_message=str(exc),
+            duration_ms=_elapsed_ms(started_at),
+            meta={"url": url},
+        )
+
+    raw_text = _decode_bytes(raw_bytes, content_type)
+    if _is_plain_content_type(content_type):
+        body = raw_text.strip()
+        if not body:
+            return AdapterResult(
+                ok=False,
+                adapter="http_basic",
+                content="",
+                error_code=ErrorCode.EMPTY,
+                error_message="Empty plain-text response",
+                duration_ms=_elapsed_ms(started_at),
+                meta={"status": status, "url": final_url, "content_type": content_type},
+            )
+        title = parsed.netloc or url
+        markdown = f"# {title}\n\nSource: {url}\n\n{body}"
+        return AdapterResult(
+            ok=True,
+            adapter="http_basic",
+            content=markdown,
+            error_code=ErrorCode.OK,
+            duration_ms=_elapsed_ms(started_at),
+            meta={
+                "status": status,
+                "url": final_url,
+                "content_type": content_type,
+                "title": title,
+            },
+        )
+
+    if _has_antibot_marker(raw_text):
+        return AdapterResult(
+            ok=False,
+            adapter="http_basic",
+            content="",
+            error_code=ErrorCode.BLOCKED_ANTIBOT,
+            error_message="Anti-bot interstitial detected",
+            duration_ms=_elapsed_ms(started_at),
+            meta={"status": status, "url": final_url, "content_type": content_type},
+        )
+
+    title, body = html_to_text(raw_text)
+    if _has_antibot_marker(f"{title}\n{body}"):
+        return AdapterResult(
+            ok=False,
+            adapter="http_basic",
+            content="",
+            error_code=ErrorCode.BLOCKED_ANTIBOT,
+            error_message="Anti-bot interstitial detected",
+            duration_ms=_elapsed_ms(started_at),
+            meta={"status": status, "url": final_url, "content_type": content_type},
+        )
+
+    non_ws_len = len(re.sub(r"\s+", "", body))
+    if non_ws_len < _MIN_HTML_CHARS:
+        return AdapterResult(
+            ok=False,
+            adapter="http_basic",
+            content="",
+            error_code=ErrorCode.EMPTY,
+            error_message=f"Extracted body too short ({non_ws_len} non-whitespace chars)",
+            duration_ms=_elapsed_ms(started_at),
+            meta={"status": status, "url": final_url, "content_type": content_type},
+        )
+
+    heading = title or url
+    markdown = f"# {heading}\n\nSource: {url}\n\n{body}"
+    return AdapterResult(
+        ok=True,
+        adapter="http_basic",
+        content=markdown,
+        error_code=ErrorCode.OK,
+        duration_ms=_elapsed_ms(started_at),
+        meta={
+            "status": status,
+            "url": final_url,
+            "content_type": content_type,
+            "title": heading,
+        },
+    )
