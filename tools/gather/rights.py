@@ -40,7 +40,8 @@ _PERMISSIVE_WITH_ATTR_RE = re.compile(
     re.IGNORECASE,
 )
 _RESTRICTED_RE = re.compile(
-    r"all rights reserved|fair[\s_-]*use|non[\s_-]*free|copyrighted|restricted|proprietary",
+    r"all rights reserved|fair[\s_-]*use|non[\s_-]*free|copyrighted|restricted|proprietary"
+    r"|(?<![a-z0-9])nd(?![a-z0-9])|no[\s_-]*deriv",  # no-derivatives forbids the editing assets are gathered for
     re.IGNORECASE,
 )
 _NONCOMMERCIAL_RE = re.compile(r"\bcc[\s_-]*by[\s_-]*(?:[a-z-]+-)?nc\b|non[\s_-]*commercial", re.IGNORECASE)

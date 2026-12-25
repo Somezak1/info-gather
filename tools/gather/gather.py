@@ -81,7 +81,7 @@ def _normalize_cookie_expiry(raw_exp: int) -> float:
     return float(raw_exp)
 
 
-def _inspect_cookie_file(path: Path, now: float | None = None) -> dict[str, Any]:
+def _inspect_cookie_file(path: Path, now: float | None = None, *, login_cookie: str = "") -> dict[str, Any]:
     """Inspect Netscape cookie file existence, mode, and expiry timestamps without reading values."""
     cur_now = time.time() if now is None else float(now)
     if not path.is_file() or path.stat().st_size == 0:
@@ -90,6 +90,7 @@ def _inspect_cookie_file(path: Path, now: float | None = None) -> dict[str, Any]
     valid = 0
     expired = 0
     session = 0
+    login_valid = False
     earliest_valid: float | None = None
     try:
         with path.open("r", encoding="utf-8", errors="replace") as fh:
@@ -104,10 +105,12 @@ def _inspect_cookie_file(path: Path, now: float | None = None) -> dict[str, Any]
                     raw_exp = int(parts[4])
                 except ValueError:
                     continue
+                exp_sec = _normalize_cookie_expiry(raw_exp)
+                if parts[5] == login_cookie and (raw_exp == 0 or exp_sec > cur_now):
+                    login_valid = True
                 if raw_exp == 0:
                     session += 1
                     continue
-                exp_sec = _normalize_cookie_expiry(raw_exp)
                 if exp_sec > cur_now:
                     valid += 1
                     if earliest_valid is None or exp_sec < earliest_valid:
@@ -123,6 +126,7 @@ def _inspect_cookie_file(path: Path, now: float | None = None) -> dict[str, Any]
         "valid_cookies": valid,
         "expired_cookies": expired,
         "session_cookies": session,
+        "login_valid": login_valid,
     }
     if earliest_valid is not None:
         try:
@@ -272,28 +276,29 @@ def _cmd_doctor(policy: dict[str, Any], *, fast: bool = False) -> dict[str, Any]
             "install_hint": hint,
         }
 
-    file_specs: list[tuple[str, str, str]] = [
+    file_specs: list[tuple[str, str, str, str]] = [
         (
             "~/tools/yt_cookies.txt",
             yt_cookies_raw,
             "Export YouTube browser cookies to ~/tools/yt_cookies.txt",
+            "LOGIN_INFO",
         ),
         (
             "~/tools/bili_cookies.txt",
             bili_cookies_raw,
             "Export Bilibili browser cookies to ~/tools/bili_cookies.txt",
+            "SESSDATA",
         ),
     ]
     warnings: list[str] = []
-    for name, raw_path, hint in file_specs:
+    for name, raw_path, hint, login_cookie in file_specs:
         expanded = Path(raw_path).expanduser()
-        meta = _inspect_cookie_file(expanded)
+        meta = _inspect_cookie_file(expanded, login_cookie=login_cookie)
         exists = bool(meta.get("exists"))
         valid = int(meta.get("valid_cookies") or 0)
         expired = int(meta.get("expired_cookies") or 0)
         session = int(meta.get("session_cookies") or 0)
-        all_expired = exists and valid == 0 and session == 0 and expired > 0
-        ready = exists and not all_expired
+        ready = exists and bool(meta["login_valid"])
         entry: dict[str, Any] = {
             "ready": ready,
             "path": str(expanded) if exists else None,
@@ -306,8 +311,8 @@ def _cmd_doctor(policy: dict[str, Any], *, fast: bool = False) -> dict[str, Any]
             entry["session_cookies"] = session
             if "earliest_expiry" in meta:
                 entry["earliest_expiry"] = meta["earliest_expiry"]
-            if all_expired:
-                warnings.append(f"{name}: all {expired} cookie(s) expired; re-export required")
+            if not ready:
+                warnings.append(f"{name}: login cookie {login_cookie} is missing or expired; log in again and re-export")
             if meta.get("world_or_group_readable"):
                 warnings.append(f"{name}: permissions {meta['mode']} too open; run `chmod 600 {name}`")
         checks[name] = entry
@@ -698,7 +703,8 @@ def _handle_trace_cmd(args: argparse.Namespace, data_dir: Path) -> int:
     traces_dir = data_dir / "traces"
     if tcmd == "start":
         tid = make_task_id(args.slug)
-        _emit_json({"ok": True, "task_id": tid, "env": f"GATHER_TASK_ID={tid}"})
+        lessons = [row["lesson"] for row in list_task_traces(traces_dir, limit=5) if row.get("lesson")]
+        _emit_json({"ok": True, "task_id": tid, "env": f"GATHER_TASK_ID={tid}", "recent_lessons": lessons})
         return 0
     if tcmd == "list":
         if args.limit <= 0:

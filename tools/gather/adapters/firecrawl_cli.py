@@ -9,14 +9,9 @@ import subprocess
 import time
 from typing import Any
 
-from tools.gather.adapters.base import AdapterResult, ErrorCode
+from tools.gather.adapters.base import INTERSTITIAL_MARKERS, AdapterResult, ErrorCode
 
 _DEFAULT_PACKAGE = "firecrawl-cli@latest"
-_INTERSTITIAL_MARKERS = (
-    "just a moment...",
-    "cf-browser-verification",
-    "checking your browser",
-)
 _BLOCKED_OR_QUOTA_RE = re.compile(
     r"\b(?:402|403|429)\b"
     r"|too\s+many\s+requests"
@@ -210,7 +205,7 @@ def _run_firecrawl(
         )
 
     lowered_stdout = stdout.lower()
-    if any(marker in lowered_stdout for marker in _INTERSTITIAL_MARKERS):
+    if subargs[0] == "scrape" and any(marker in lowered_stdout for marker in INTERSTITIAL_MARKERS):
         return AdapterResult(
             ok=False,
             adapter="firecrawl_cli",
@@ -227,6 +222,9 @@ def _run_firecrawl(
             payload = json.loads(stdout)
         except json.JSONDecodeError:
             payload = None
+        page = payload.get("metadata") if isinstance(payload, dict) else None
+        if isinstance(page, dict) and int(page.get("statusCode") or 0) >= 400:
+            payload = {"error": f"HTTP {page['statusCode']}"}  # the site answered with an error page
         if isinstance(payload, dict) and (payload.get("success") is False or payload.get("error")):
             err_msg = str(payload.get("error") or combined)
             code = (
@@ -290,8 +288,8 @@ def fetch(
     which: Any = shutil.which,
     **opts: Any,
 ) -> AdapterResult:
-    """Scrape a URL using `npx -y firecrawl-cli@latest scrape <url>`."""
-    return _run_firecrawl(["scrape", url], cfg, runner, which, {"url": url}, **opts)
+    """Scrape a live copy (no cached page) using `npx -y firecrawl-cli@latest scrape <url>`."""
+    return _run_firecrawl(["scrape", url, "--max-age", "0", "--json"], cfg, runner, which, {"url": url}, **opts)
 
 
 def search(

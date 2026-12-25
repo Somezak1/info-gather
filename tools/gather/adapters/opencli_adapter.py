@@ -94,6 +94,7 @@ _AUTH_MARKERS = (
     "not logged in",
     "login required",
     "unauthorized",
+    "verify login/security state",  # Douyin search, e.g. a captcha that upstream cannot see
 )
 _SESSION_BUSY_CODES = frozenset({"SESSION_BUSY", "SLOT_WAIT_TIMEOUT", "SLOT_CONFLICT"})
 _SESSION_BUSY_RE = re.compile(
@@ -351,6 +352,13 @@ def _format_opencli_markdown(site: str, verb: str, payload: Any, raw_stdout: str
         return target.strip()
 
     if isinstance(target, list):
+        if site == "douyin" and verb == "search":
+            # Upstream fills these with a constant 0 because search cards do not carry them.
+            unknown = ("plays", "comments", "shares")
+            target = [
+                {k: v for k, v in item.items() if v != 0 or k not in unknown} if isinstance(item, dict) else item
+                for item in target
+            ]
         lines = [f"# OpenCLI {site} {verb}", ""]
         for idx, item in enumerate(target, start=1):
             lines.extend(_render_record_lines(idx, item))
@@ -572,6 +580,7 @@ def run_command(
             "site": site,
             "verb": norm_verb,
             "returncode": proc.returncode,
+            "retry_after_sec": backoff_sec,
         }
         if session_busy:
             hint = (
@@ -580,7 +589,6 @@ def run_command(
                 f"`{binary} daemon restart` if stuck."
             )
             timeout_meta["session_busy"] = True
-            timeout_meta["retry_after_sec"] = backoff_sec
             timeout_meta["hint"] = hint
             base_msg = f"{base_msg} | Hint: {hint}"
         return AdapterResult(
@@ -675,10 +683,10 @@ def fetch(
             q_match = re.search(r"/question/(\d+)", url)
             if q_match:
                 primary_verb = "question"
-                primary_args = [q_match.group(1)]
+                primary_args = [q_match.group(1), "--limit", "20"]
             elif re.fullmatch(r"\d+", url.strip()):
                 primary_verb = "question"
-                primary_args = [url.strip()]
+                primary_args = [url.strip(), "--limit", "20"]
             else:
                 return AdapterResult(
                     ok=False,
@@ -709,6 +717,10 @@ def fetch(
         )
 
     primary = run_command(channel, primary_verb, primary_args, cfg, runner=runner, which=which)
+    if primary.ok and primary_verb == "question":
+        primary.content = (
+            "> At most 20 answers, each cut to 200 characters; fetch the /answer/ URLs for full text.\n\n" + primary.content
+        )
     if not primary.ok or not (include_comments and supports_comments):
         return primary
 

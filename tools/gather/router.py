@@ -98,7 +98,15 @@ _TERMINAL_ERROR_ACTIONS: dict[ErrorCode, tuple[str, str | None, str]] = {
         "Human browser verification required",
     ),
     ErrorCode.WRITE_FORBIDDEN: ("failed", None, "Write operation forbidden"),
+    ErrorCode.NOT_FOUND: ("failed", None, "Page not found"),
 }
+_QUEUE_RETRY_SEC = 45
+
+
+def _is_unreadable(text: str) -> bool:
+    """PDF/binary bytes or wrongly decoded text that a later adapter may still read."""
+    is_pdf = re.match(r"(?:# .*\n\nSource: .*\n\n)?%PDF-\d", text)  # raw, or under the http_basic header
+    return bool(is_pdf) or text[:4000].count("\ufffd") > 40
 
 
 def _which_probe(default_binary: str) -> Callable[[dict[str, Any]], bool]:
@@ -557,7 +565,8 @@ class GatherRouter:
         if warnings:
             record["warnings"] = list(warnings)
         append_run(self.runs_path, record)
-        return self._maybe_review_suggestion(mode, channel, ok=ok, degraded=degraded)
+        dead_link = bool(error) and error.get("code") == ErrorCode.NOT_FOUND.value
+        return self._maybe_review_suggestion(mode, channel, ok=ok or dead_link, degraded=degraded)
 
     def _fail_envelope(
         self,
@@ -654,8 +663,10 @@ class GatherRouter:
     ) -> dict[str, Any]:
         run_id = make_run_id()
 
-        remaining = self.guard.check_cooldown(channel)
-        if remaining is not None:
+        def _cooldown_block() -> dict[str, Any] | None:
+            remaining = self.guard.check_cooldown(channel)
+            if remaining is None:
+                return None
             return self._cooldown_envelope(
                 run_id=run_id,
                 mode=mode,
@@ -667,6 +678,10 @@ class GatherRouter:
                 ),
                 task_id=task_id,
             )
+
+        blocked = _cooldown_block()
+        if blocked is not None:
+            return blocked
 
         if via is not None:
             chain = [via]
@@ -696,11 +711,15 @@ class GatherRouter:
 
         channel_cfg = self.policy.get("channels", {}).get(channel, {})
         rate_limit = channel_cfg.get("rate_limit")
+        cooldown_sec = int((rate_limit or {}).get("circuit_breaker_cooldown_sec", _DEFAULT_COOLDOWN_SEC))
         attempts: list[dict[str, Any]] = []
         last_meta: dict[str, Any] = {}
+        retryable: tuple[dict[str, Any], dict[str, Any]] | None = None
         total_filtered = 0
 
         for adapter_name in chain:
+            if adapter_name == "bsk_handoff" and retryable is not None:
+                break  # a busy or slow browser needs a retry, not a human login
             adapter_modes = self.registry.get(adapter_name)
             fn = adapter_modes.get(mode) if isinstance(adapter_modes, dict) else None
             if fn is None:
@@ -763,7 +782,12 @@ class GatherRouter:
             )
             try:
                 with conc_ctx:
+                    blocked = _cooldown_block()  # another call may have tripped it while this one queued
+                    if blocked is not None:
+                        return blocked
                     res = invoke_fn(fn, adapter_cfg, adapter_name, run_id)
+                    if res.error_code == ErrorCode.RISK_CONTROL:  # before the next queued call gets its turn
+                        self.guard.trip_cooldown(channel, cooldown_sec, res.error_message or "risk_control")
             except TimeoutError as exc:
                 res = AdapterResult(
                     ok=False,
@@ -772,6 +796,7 @@ class GatherRouter:
                     error_code=ErrorCode.TIMEOUT,
                     error_message=str(exc),
                     duration_ms=int((time.monotonic() - started_at) * 1000),
+                    meta={"retry_after_sec": _QUEUE_RETRY_SEC},
                 )
             except Exception as exc:
                 res = AdapterResult(
@@ -782,6 +807,10 @@ class GatherRouter:
                     error_message=str(exc),
                     duration_ms=int((time.monotonic() - started_at) * 1000),
                 )
+
+            if res.ok and mode == "fetch" and _is_unreadable(res.content):
+                res.ok, res.error_code = False, ErrorCode.EMPTY
+                res.error_message = "Body is a PDF/binary file or garbled text"
 
             last_meta = res.meta if isinstance(res.meta, dict) else {}
             raw_attempt_filtered = last_meta.get("filtered_out")
@@ -805,6 +834,8 @@ class GatherRouter:
                     "message": res.error_message,
                 }
             )
+            if retryable is None and last_meta.get("retry_after_sec") is not None:
+                retryable = (attempts[-1], last_meta)
 
             if res.ok:
                 final_content = res.content
@@ -815,6 +846,7 @@ class GatherRouter:
                 asr_summary: dict[str, Any] | None = None
                 media_mode: dict[str, Any] | None = None
                 warnings: list[str] = self._detect_fallback_degradation(attempts, adapter_name)
+                warnings.extend(last_meta.get("warnings") or [])
                 partial_error: dict[str, Any] | None = None
                 partial_status = "partial_media_failed"
 
@@ -929,21 +961,19 @@ class GatherRouter:
                     "message": res.error_message or default_msg,
                 }
                 if res.error_code == ErrorCode.RISK_CONTROL:
-                    cooldown_sec = int(
-                        (rate_limit or {}).get(
-                            "circuit_breaker_cooldown_sec", _DEFAULT_COOLDOWN_SEC
-                        )
-                    )
-                    self.guard.trip_cooldown(
-                        channel,
-                        cooldown_sec,
-                        res.error_message or "risk_control",
-                    )
                     err["cooldown_sec"] = cooldown_sec
                 elif res.error_code == ErrorCode.HUMAN_BROWSER_NEEDED:
                     hint = res.meta.get("hint") if isinstance(res.meta, dict) else None
                     if hint:
                         err["hint"] = hint
+                    if len(attempts) > 1:
+                        first = attempts[0]
+                        err["message"] += f" (after {first['adapter']} {first['error_code']}: {str(first['message'])[:200]})"
+                elif res.error_code == ErrorCode.NOT_FOUND:
+                    err["hint"] = (
+                        "If the page should exist (login-only pages also answer 404), retry with --via bsk "
+                        "and check that the text is not an error page."
+                    )
                 return self._fail_envelope(
                     run_id=run_id,
                     mode=mode,
@@ -964,7 +994,7 @@ class GatherRouter:
             a["error_code"] == ErrorCode.NOT_INSTALLED.value for a in attempts
         )
         action_required = "INSTALL_ADAPTER" if all_not_installed else None
-        last_attempt = attempts[-1]
+        last_attempt, last_meta = retryable or (attempts[-1], last_meta)
         final_error: dict[str, Any] = {
             "code": last_attempt["error_code"],
             "message": last_attempt["message"]
@@ -1351,6 +1381,10 @@ class GatherRouter:
                             partial_error = {"code": "VIDEO_FAILED", "message": video_err}
                             partial_status = "partial_video_failed"
 
+            # An X thread also lists replies; only the fetched post decides the label.
+            post_id = re.search(r"/status/(\d+)", url)
+            posts = re.split(r"\n(?=\d+\. \*\*)", content)
+            own_post = next((p for p in posts if post_id and f"- id: {post_id[1]}\n" in p), content)
             is_video_context = (
                 resolved_channel.lower() in _VIDEO_CHANNELS
                 or want_audio
@@ -1359,6 +1393,7 @@ class GatherRouter:
                 or bool(video_path)
                 or had_subtitles
                 or adapter_name == "ytdlp"
+                or "video.twimg.com/" in own_post
             )
             media_mode: dict[str, Any] | None = None
             if is_video_context:
@@ -1405,7 +1440,9 @@ class GatherRouter:
             fetch_params["force_asr"] = True
         if diarize:
             fetch_params["diarize"] = True
-        need_post = bool(want_audio or want_video or via == "ytdlp" or resolved_channel.lower() in _VIDEO_CHANNELS)
+        need_post = bool(
+            want_audio or want_video or via == "ytdlp" or resolved_channel.lower() in _VIDEO_CHANNELS | {"x"}
+        )
         return self._execute_chain(
             mode="fetch",
             channel=resolved_channel,

@@ -11,19 +11,19 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from tools.gather.adapters.base import AdapterResult, ErrorCode, run_with_graceful_timeout
-
-_INTERSTITIAL_MARKERS = (
-    "just a moment...",
-    "cf-browser-verification",
-    "checking your browser",
-    "enable javascript and cookies to continue",
+from tools.gather.adapters.base import (
+    INTERSTITIAL_MARKERS as _INTERSTITIAL_MARKERS,
+    AdapterResult,
+    ErrorCode,
+    run_with_graceful_timeout,
 )
+
 _STDIO_URL_TOKEN_RE = re.compile(
     r"<(?:GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH)\s+[^>]+>",
     re.IGNORECASE,
 )
 _STDIO_BARE_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_STDIO_FETCHED_STATUS_RE = re.compile(r"\bfetched\s*\(\s*(\d{3})\s*\)", re.IGNORECASE)
 _STDIO_FETCHED_200_RE = re.compile(r"\bfetched\s*\(\s*200\s*\)", re.IGNORECASE)
 _STDIO_FETCHED_ANTIBOT_RE = re.compile(
     r"\bfetched\s*\(\s*(?:403|429)\s*\)",
@@ -39,13 +39,21 @@ _BODY_HTTP_STATUS_RE = re.compile(
     r"|status(?:\s+code)?[:\s]+(?:403|429)\b",
     re.IGNORECASE,
 )
-_SHORT_BODY_STATUS_RE = re.compile(r"\b(?:403|429)\b")
+_SHORT_BODY_STATUS_RE = re.compile(r"\b(?:403|429)\b|人机验证")
 _SHORT_BODY_LIMIT = 300
 _INTERSTITIAL_BODY_LIMIT = 4000
+# Thinner pages are mostly error, login, loading or bot-check stubs; the rendered-browser step decides.
+_MIN_VISIBLE_CHARS = {"scrapling_http": 400, "scrapling_stealth": 40}
 
 
 def _elapsed_ms(started_at: float) -> int:
     return int((time.monotonic() - started_at) * 1000)
+
+
+def _visible_len(markdown: str) -> int:
+    """Count non-whitespace characters, ignoring images and link targets."""
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", markdown)
+    return len(re.sub(r"\s+|(?<=\])\([^)]*\)", "", text))
 
 
 def resolve_binary(cfg: dict[str, Any], which: Any = shutil.which) -> str | None:
@@ -194,14 +202,28 @@ def _run_scrapling(
                 meta={"url": url, "returncode": proc.returncode},
             )
 
+        # Scrapling exits 0 and saves the error page for 4xx/5xx, so trust the status it logged.
+        statuses = _STDIO_FETCHED_STATUS_RE.findall(combined)
+        if statuses and int(statuses[-1]) >= 400:
+            return AdapterResult(
+                ok=False,
+                adapter=adapter_name,
+                content="",
+                error_code=ErrorCode.NOT_FOUND if statuses[-1] in ("404", "410") else ErrorCode.EXEC_ERROR,
+                error_message=f"HTTP {statuses[-1]}",
+                duration_ms=_elapsed_ms(started_at),
+                meta={"url": url},
+            )
+
         clean_content = file_content.strip()
-        if not clean_content:
+        visible = _visible_len(clean_content)
+        if visible < _MIN_VISIBLE_CHARS[adapter_name]:
             return AdapterResult(
                 ok=False,
                 adapter=adapter_name,
                 content="",
                 error_code=ErrorCode.EMPTY,
-                error_message="scrapling produced empty output",
+                error_message=f"scrapling got only {visible} visible characters",
                 duration_ms=_elapsed_ms(started_at),
                 meta={"url": url},
             )

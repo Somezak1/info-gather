@@ -16,7 +16,7 @@
 3. **为什么要单独建小号 Profile？**
    - **账号与 Cookie 隔离**：和日常主力浏览器彻底分开，避免误操作或风控连累主账号。
    - **免反复扫码**：登录一次后保持登录态，平时只要让这个 Chrome 窗口在后台开着（最小化即可），`opencli` 就能直接复用会话，不用每次重新扫码。
-   - **自动锁定 Profile**：只要**只在这个新 Profile 里**安装 OpenCLI 扩展（日常主 Profile 不装），`opencli` 检测到只有一个已连接的浏览器 Profile 时会自动选中它，零额外配置。
+   - **锁定专用 Profile**：**只在这个新 Profile 里**安装 OpenCLI 扩展（日常主 Profile 不装），再按第 3 步末尾的命令把它命名为 `research`。`gather` 只认这个名字，不会误用主账号。
 
 ### 第 2 步：在「调研小号」Chrome 里安装 OpenCLI Browser Bridge 扩展
 
@@ -41,14 +41,13 @@
 - 抖音：<https://www.douyin.com>
 - （可选）知乎：<https://www.zhihu.com>、B站：<https://www.bilibili.com>
 
-> 💡 **如果你不小心在多个 Chrome Profile 里都装了扩展**：
-> 可以用下面几行命令查看并指定默认使用哪个 Profile：
+> 💡 **把这个 Profile 命名为 `research`（必做一次）**：
 > ```bash
 > opencli profile list                  # 查看已连接的 Chrome Profile 和 contextId
 > opencli profile rename <contextId> research
 > opencli profile use research          # 设为默认 Profile
 > ```
-> 或者把别名写入 `tools/gather/routing.toml` 的 `[adapters.opencli]` 下：`profile = "research"`。
+> `tools/gather/routing.toml` 默认就是 `[adapters.opencli]` 下的 `profile = "research"`；想用别的名字，两处要一致。
 
 ---
 
@@ -68,7 +67,7 @@ gather doctor
 
 - `opencli doctor`：输出中 `"extensionConnected": true`，且 `"connectivity": {"ok": true, ...}`。
   - 如果提示 `Browser Bridge extension not connected`：先确认**调研小号 Chrome 窗口正在运行**且扩展已开启，然后执行 `opencli daemon restart` 重试。
-- `gather doctor`：一次校验全部依赖（`python3`、`yt-dlp`、`ffmpeg`、`scrapling`、`opencli`、`npx`、`douyin-dl`、`bsk`）、Cookie 文件存在性/过期时间/权限（`~/tools/yt_cookies.txt`、`~/tools/bili_cookies.txt`）、API 凭证（GitHub 自动按 `GITHUB_TOKEN` → `GITHUB_PERSONAL_ACCESS_TOKEN` → `GH_TOKEN` 读取，以及可选 `FIRECRAWL_API_KEY`）、`opencli`/`bsk` 守护进程与浏览器扩展连通性（加 `--fast` 可跳过在线 daemon 探测），以及 `asr` 三路转写密钥就绪状态（均不泄露密钥值）。如有缺失、过期或断连，`warnings` 会明示且核心项异常时返回 `"ok": false` 与退出码 `1`。
+- `gather doctor`：一次校验全部依赖（`python3`、`yt-dlp`、`ffmpeg`、`scrapling`、`opencli`、`npx`、`douyin-dl`、`bsk`）、Cookie 文件权限与登录是否过期（`~/tools/yt_cookies.txt`、`~/tools/bili_cookies.txt`）、API 凭证（GitHub 自动按 `GITHUB_TOKEN` → `GITHUB_PERSONAL_ACCESS_TOKEN` → `GH_TOKEN` 读取，以及可选 `FIRECRAWL_API_KEY`）、`opencli`/`bsk` 守护进程与浏览器扩展连通性（加 `--fast` 可跳过在线 daemon 探测），以及 `asr` 三路转写密钥就绪状态（均不泄露密钥值）。缺失的工具或 Cookie 文件在 `checks` 里标为 `ready: false`，登录过期或断连写入 `warnings`；核心项异常时返回 `"ok": false` 与退出码 `1`。
 
 ---
 
@@ -99,10 +98,10 @@ gather doctor
 | 检查环境 | `gather doctor [--fast]` | 检查依赖工具、Cookie 过期与权限、GitHub/Firecrawl/ASR 密钥及浏览器扩展连通性 |
 | 查看渠道预设 | `gather presets` | 查看默认必查（`x`, `github`, `douyin`）与预设组合 |
 | 抓取单个链接 | `gather fetch "<url>"` | 自动识别域名并按 `routing.toml` 逐级降级抓取（发生低保真降级时标 `degraded: true`） |
-| 带评论 / 下载音频 | `gather fetch "<url>" --include comments --audio` | 支持平台（含 B站 / YouTube / 小红书 / 抖音）抓正文+评论；评论失败会写入 `warnings` |
+| 带评论 / 下载音频 | `gather fetch "<url>" --include comments --audio` | 支持平台（含 B站 / YouTube / 小红书 / 抖音）抓正文+评论；评论接口报错会写入 `warnings`，YouTube / B站 没取到评论时不单独提示（正文里没有评论区即为没取到） |
 | 视频字幕优先 + ASR 转写 | `gather fetch "<url>" --asr [qwen\|scribe\|gemini]` | 默认 `qwen`；**先探 `.vtt`/`.srt` 字幕、无字幕再下音频**；支持 `--force-asr`、`--diarize`、`--cleanup-audio` |
 | 低清视频 / 片段裁切（多模态直看） | `gather fetch "<url>" --video [--clip 00:30-01:45]` | 受 `[adapters.video]` 时长/分辨率/体积阈值保护（默认 ≤5m 短 / 5–15m 先文后画 / ≤480p / ≤50MB）；返回 `media_mode` 回执 |
-| 学术论文检索 / 读取 | `gather search arxiv\|openalex\|academic "<q>"` | 免费免登录；`gather fetch` 支持 `arxiv.org/{abs,pdf,html}/...`、`openalex.org/W...`、`doi.org/...` |
+| 学术论文检索 / 读取 | `gather search arxiv\|openalex\|academic "<q>"` | 免费免登录；`gather fetch` 支持 `arxiv.org/{abs,pdf,html}/...`、`openalex.org/W...`、`doi.org/...`，返回元数据和摘要；arXiv 全文用 `gather fetch https://arxiv.org/html/<id> --via scrapling_http` |
 | 公开协议素材检索 | `gather search media "<q>" [--media-type image\|video]` | 默认过滤非自由/未核实协议（`wikimedia` / `nasa` / `internet_archive` 免 key，可选 `pexels`） |
 | 版权受控素材下载 | `gather asset "<url>" --source <s> --license "<lic>"` | 流式下载限体积并生成 `.meta.json` 版权卡；**拦截私人博主域名**进入可复用库（除非显式加 `--reference-only` 单独隔离） |
 | 本地音视频独立转写 | `gather transcribe "<file>" [--asr qwen\|scribe\|gemini]` | 转写任意本地音视频并落盘 Markdown；`--cleanup-audio` 仅允许删除 `data/gather/audio/` 内缓存 |
@@ -112,8 +111,8 @@ gather doctor
 | 查看风控冷却 | `gather cooldown --status` | 查看哪些渠道正在熔断冷却中 |
 | 手动解除冷却 | `gather cooldown --clear xiaohongshu` | **谨慎使用**：仅在确认风控已解除且愿意承担风险时手动清理 |
 | 记录效果反馈 | `gather feedback --channel xiaohongshu --rating blocked --note "触发 300017"` | 记录某次抓取的好坏或封控情况（可带 `--task <id>` 关联任务） |
-| 精简任务 Trace | `gather trace start "<slug>"` / `finish <id> --topic "..."` / `show <id> [--format md]` / `list` | 配合 `--task <id>` 或 `GATHER_TASK_ID` 将同一次调研聚合成紧凑单行 JSON（`data/gather/traces/<id>.json`），供 Agent 复盘与自我迭代 |
-| 生成巡检报告 | `gather review --days 14 --format md [--no-mark]` | 按渠道/模式/适配器/高失败域名/视频处理方式/ASR 费用/近期任务教训拆表并输出候选 `routing.toml` 建议（默认重置提醒计数） |
+| 精简任务 Trace | `gather trace start "<slug>"` / `finish <id> --topic "..."` / `show <id> [--format md]` / `list` | 配合 `--task <id>` 或 `GATHER_TASK_ID` 将同一次调研聚合成紧凑单行 JSON（`data/gather/traces/<id>.json`），供 Agent 复盘与自我迭代；`start` 会带回最近 5 次任务的教训 |
+| 生成巡检报告 | `gather review --days 14 --format md [--no-mark]` | 按渠道/模式/适配器/高失败域名/视频处理方式/ASR 费用/近期任务教训拆表并指出表现差的渠道和域名（默认重置提醒计数） |
 
 > **输出与隐私说明**：
 > - 抓取的长文本会完整保存为 Markdown 到 `data/gather/out/YYYY-MM-DD/`，终端仅打印一行精简 JSON 摘要（含 `output_path`、`chars`、`preview`），不会撑爆对话上下文。
@@ -151,10 +150,10 @@ gather prune --days 7 --scope audio
 ```
 
 - **静音处切片**：长音频超过单段上限（`qwen` 默认 240s）时，会先用 `ffmpeg silencedetect` 查找停顿中点并通过 `-segment_times` 切分，避免把词语从中间劈断；若未检测到合适静音段或探测失败，自动回退固定时长切片。
-- **失败保留音频 & 显式报错**：`--cleanup-audio` 仅在 ASR 成功（`ok` / `no_speech`）后删除 `data/gather/audio/` 下的 `.m4a`，并在 Markdown 中标记 `- Audio: (cleaned: <文件名>)`；瞬时 TLS/网络抖动及 429/5xx 会自动重试最多 3 次；若仍失败则外层返回 `"ok": false`（`status: "partial_asr_failed"`），同时保留正文 Markdown 与原音频以便用 `gather transcribe` 重试。
+- **失败保留音频 & 显式报错**：`--cleanup-audio` 仅在 ASR 成功（`ok` / `no_speech`）后删除 `data/gather/audio/` 下的 `.m4a`，并在 Markdown 中标记 `- Audio: (cleaned: <文件名>)`；瞬时 TLS/网络抖动及 429/5xx 最多尝试 3 次；若仍失败则外层返回 `"ok": false`（`error.code: "ASR_FAILED"`），同时保留正文 Markdown 与原音频以便用 `gather transcribe` 重试。
 - **独立转写保护**：`gather transcribe --cleanup-audio` 只会删除位于 `data/gather/audio/` 目录内的缓存文件，遇到外部路径会跳过删除并写入 `warnings`。
-- **费用与视频处理方式回执**：每次涉及视频的 `fetch` 都会在 JSON、`runs.jsonl` 和 Markdown 写入 `media_mode`（`直看视频` / `先文后画` / `仅看原生字幕` / `仅看ASR转写` / `仅看元数据` + 时长/体积或片段/原因）；`gather review --days 14 --format md` 会附带 `## By Mode & Fidelity`、`## High-Failure Domains`、`## Video Processing Modes`、`## Suggested routing.toml Changes` 与 `## ASR Summary`。
-- **自动复盘提醒**：累计新增达到 `[review].remind_every_runs`（默认 50 次）或单渠道连续失败/降级达到 `remind_consecutive_issues`（默认 3 次）时，stdout JSON 会附带 `review_suggested` 提醒字段；执行一次 `gather review` 后自动清零（加 `--no-mark` 仅查看不清零）。
+- **费用与视频处理方式回执**：YouTube / B站 / 抖音和带视频的 X 帖子，每次 `fetch` 都会在 JSON、`runs.jsonl` 和 Markdown 写入 `media_mode`（`直看视频` / `先文后画` / `仅看原生字幕` / `仅看ASR转写` / `仅看元数据` + 时长/体积或片段/原因）；小红书的返回里没有类型字段，未加 `--asr` / `--video` 时不标注，由 Agent 说明；`gather review --days 14 --format md` 会附带 `## By Mode & Fidelity`、`## High-Failure Domains`、`## Video Processing Modes`、`## Suggested routing.toml Changes` 与 `## ASR Summary`。
+- **自动复盘提醒**：累计新增达到 `[review].remind_every_runs`（默认 50 次）或单渠道连续失败/降级达到 `remind_consecutive_issues`（默认 3 次）时，stdout JSON 会附带 `review_suggested` 提醒字段，Agent 收尾时自己跑一次复盘并最多汇报 3 条；执行一次 `gather review` 后自动清零（加 `--no-mark` 仅查看不清零）。
 
 ### 4. 常见问题与可选组件
 

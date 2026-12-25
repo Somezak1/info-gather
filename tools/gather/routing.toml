@@ -186,7 +186,6 @@ impersonate = "chrome"
 pierce_shadow = false
 ai_targeted = true
 max_concurrency = 1
-disable_resources = true
 block_ads = true
 fidelity = "medium"
 
@@ -199,6 +198,7 @@ fidelity = "high"
 [adapters.opencli]
 binary = "opencli"
 timeout_sec = 90
+max_concurrency = 1
 profile = "research"
 site_slots = "xiaohongshu:1:4000-9000,twitter:1:3000-7000,douyin:1:4000-8000"
 fidelity = "high"

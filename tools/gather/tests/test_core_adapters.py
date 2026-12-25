@@ -90,7 +90,7 @@ class TestHttpBasicAdapter(unittest.TestCase):
             html = (
                 "<html><head><title>Deep Dive</title></head>"
                 "<body><article><p>This article has plenty of meaningful content for extraction "
-                "beyond forty characters easily.</p></article></body></html>"
+                "beyond the minimum length easily. " + "More body text for the reader. " * 14 + "</p></article></body></html>"
             )
             return _FakeHTTPResponse(html, url="https://example.com/post")
 
@@ -333,7 +333,7 @@ class TestGitHubApiAdapter(unittest.TestCase):
                         "full_name": "acme/agent-box",
                         "stargazers_count": 980,
                         "language": "Python",
-                        "updated_at": "2026-12-05T08:00:00Z",
+                        "pushed_at": "2026-12-05T08:00:00Z",
                         "license": {"spdx_id": "Apache-2.0"},
                         "description": "Lightweight agent sandbox.",
                         "html_url": "https://github.com/acme/agent-box",

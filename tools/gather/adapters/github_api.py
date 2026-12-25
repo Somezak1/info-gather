@@ -254,7 +254,7 @@ def _fetch_repo(
         f"- Forks: {repo_data.get('forks_count', 0)}",
         f"- Language: {repo_data.get('language') or 'N/A'}",
         f"- License: {license_name}",
-        f"- Updated: {str(repo_data.get('updated_at') or '')[:10]}",
+        f"- Last push: {_last_push(repo_data)}",
     ]
     description = (repo_data.get("description") or "").strip()
     if description:
@@ -346,17 +346,21 @@ def _fetch_issue_or_pull(
     )
 
 
+def _last_push(repo: dict[str, Any]) -> str:
+    """Last code push; `updated_at` also moves on stars, so abandoned repos would look active."""
+    return f"{str(repo.get('pushed_at') or 'N/A')[:10]}{', archived' if repo.get('archived') else ''}"
+
+
 def _format_repo_list(heading: str, items: list[dict[str, Any]]) -> str:
     lines = [f"# {heading}", ""]
     for idx, item in enumerate(items, start=1):
         repo = item.get("full_name") or "unknown/unknown"
         stars = item.get("stargazers_count", 0)
         language = item.get("language") or "N/A"
-        updated = str(item.get("updated_at") or "")[:10]
         license_name = ((item.get("license") or {}).get("spdx_id")) or "N/A"
-        description = (item.get("description") or "").strip() or "No description"
+        description = " ".join((item.get("description") or "").split())[:300] or "No description"
         url = item.get("html_url") or f"https://github.com/{repo}"
-        lines.append(f"{idx}. **{repo}** ({stars} stars, {language}, updated {updated}, license {license_name})")
+        lines.append(f"{idx}. **{repo}** ({stars} stars, {language}, last push {_last_push(item)}, license {license_name})")
         lines.append(f"   {description}")
         lines.append(f"   {url}")
     return "\n".join(lines).strip()

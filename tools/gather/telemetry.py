@@ -1036,7 +1036,6 @@ def _build_policy_suggestions(
         for w in weak:
             if strong and strong[0]["adapter"] != w["adapter"]:
                 best = strong[0]
-                key_name = f"{mode}_chain"
                 suggestions.append(
                     {
                         "kind": "reorder_chain",
@@ -1044,7 +1043,6 @@ def _build_policy_suggestions(
                             f"[channels.{ch}] {mode}: '{w['adapter']}' succeeded "
                             f"{w['ok']}/{w['active']} vs '{best['adapter']}' {best['ok']}/{best['active']}."
                         ),
-                        "snippet": f"[channels.{ch}]\n{key_name} = [\"{best['adapter']}\", \"{w['adapter']}\"]",
                     }
                 )
         for r in rows:
@@ -1056,7 +1054,6 @@ def _build_policy_suggestions(
                             f"[channels.{ch}] {mode} via '{r['adapter']}' degraded {r['degraded']} time(s); "
                             "inspect credentials or primary adapter stability."
                         ),
-                        "snippet": "",
                     }
                 )
 
@@ -1069,7 +1066,6 @@ def _build_policy_suggestions(
                         f"Host '{h['host']}' failed {h['failed']}/{h['active']} on '{h['adapter']}' "
                         f"({', '.join(f'{k}:{v}' for k, v in h['error_counts'].items()) or '-'})."
                     ),
-                    "snippet": f"[domain_overrides]\n\"{h['host']}\" = [\"<preferred_adapter>\"]",
                 }
             )
     return suggestions
@@ -1166,11 +1162,6 @@ def format_review_md(summary: dict[str, Any]) -> str:
         lines.extend(["", "## Suggested routing.toml Changes (Approval Required)", ""])
         for s in suggestions:
             lines.append(f"- **{s['kind']}**: {s['summary']}")
-            if s.get("snippet"):
-                lines.append("  ```toml")
-                for ln in s["snippet"].splitlines():
-                    lines.append(f"  {ln}")
-                lines.append("  ```")
 
     asr = summary.get("asr")
     if isinstance(asr, dict) and int(asr.get("runs") or 0) > 0:

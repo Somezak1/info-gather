@@ -11,6 +11,20 @@ from typing import Any
 
 DEFAULT_TERMINATE_GRACE_SEC = 3.0
 
+# Text of bot-check pages that are served in place of the requested content.
+INTERSTITIAL_MARKERS = (
+    "just a moment...",
+    "cf-browser-verification",
+    "checking your browser",
+    "enable javascript and cookies to continue",
+    "verifying your browser",
+    "making sure you're not a bot",
+    "requires a quick verification",
+    # the same checks as a Chinese-language browser shows them
+    "正在检查浏览器",
+    "正在确认你是不是机器人",
+)
+
 
 def run_with_graceful_timeout(
     cmd: list[str],
@@ -71,6 +85,7 @@ class ErrorCode(str, Enum):
     HUMAN_BROWSER_NEEDED = "HUMAN_BROWSER_NEEDED"
     TIMEOUT = "TIMEOUT"
     EMPTY = "EMPTY"
+    NOT_FOUND = "NOT_FOUND"
     EXEC_ERROR = "EXEC_ERROR"
     WRITE_FORBIDDEN = "WRITE_FORBIDDEN"
 

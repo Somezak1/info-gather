@@ -39,6 +39,8 @@ _PEXELS_VIDEO_API = "https://api.pexels.com/videos/search"
 _DEFAULT_UA = "gather-open-media/1.0 (https://github.com/Somezak1/info-gather)"
 _TAG_RE = re.compile(r"<[^>]+>")
 _CHUNK_BYTES = 65536
+# Internet Archive licences are typed in by uploaders, not checked by the archive.
+_UPLOADER_CLAIM = "uploader_claim_verify_before_publish"
 VALID_MEDIA_TYPES = ("all", "image", "video")
 _ALLOWED_ASSET_EXTS = {
     ".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg",
@@ -121,7 +123,7 @@ def _render_media_markdown(provider: str, query: str, media_type: str, items: li
         "",
         f"- Media Type: {media_type}",
         f"- Returned: {len(items)} (filtered out non-open/unverified: {filtered_out})",
-        "- Note: Download verified items with `gather asset \"<download_url>\" --source "
+        "- Note: Download items with `gather asset \"<download_url>\" --source "
         f"{provider} --license \"<license>\" --author \"<author>\" --source-page \"<source_page>\"`.",
         "",
     ]
@@ -438,10 +440,10 @@ def search_internet_archive(
                 "media_type": kind,
                 "license": lic_label,
                 "license_url": lic_url,
-                "usage_rights": classify_license_terms(lic_label),
+                "usage_rights": _UPLOADER_CLAIM,
                 "author": author[:120],
                 "source_page": f"https://archive.org/details/{quote(ident)}",
-                "download_url": f"https://archive.org/download/{quote(ident)}",
+                "download_url": f"https://archive.org/download/{quote(ident)} (file list: fetch it, then pass one file URL)",
                 "description": _strip_html(doc.get("description") or ""),
             }
         )
@@ -603,6 +605,8 @@ def download_asset(
             )
 
     usage_rights = "reference_only_do_not_publish" if (reference_only or from_private) else lic_status
+    if usage_rights == lic_status and source.strip().lower() == "internet_archive":
+        usage_rights = _UPLOADER_CLAIM
     max_bytes = int(max(1.0, float(max_mb)) * 1024 * 1024)
     req = urllib.request.Request(url, headers={"User-Agent": _DEFAULT_UA})
     open_fn = opener or urllib.request.urlopen
@@ -616,6 +620,8 @@ def download_asset(
         with open_fn(req, timeout=timeout_sec) as resp:
             headers = getattr(resp, "headers", {}) or {}
             content_type = str(headers.get("Content-Type", "application/octet-stream")).split(";", 1)[0].strip().lower()
+            if content_type == "text/html":
+                return None, ErrorCode.EXEC_ERROR.value, "URL is a web page, not a media file; pass the direct file URL"
             cl_raw = headers.get("Content-Length")
             if cl_raw and str(cl_raw).isdigit() and int(cl_raw) > max_bytes:
                 size_mb = round(int(cl_raw) / (1024 * 1024), 2)

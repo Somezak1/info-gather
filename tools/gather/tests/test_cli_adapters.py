@@ -66,7 +66,7 @@ class TestScraplingCliAdapter(unittest.TestCase):
             tmp_md = Path(cmd[4])
             observed_tmp_paths.append(tmp_md)
             self.assertTrue(tmp_md.exists())
-            tmp_md.write_text("# Scraped Title\n\nClean AI-targeted body.", encoding="utf-8")
+            tmp_md.write_text("# Scraped Title\n\n" + "Clean AI-targeted body. " * 24, encoding="utf-8")
             return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
 
         res_default = scrapling_cli.fetch_http(
@@ -176,7 +176,7 @@ class TestScraplingCliAdapter(unittest.TestCase):
             captured_cmds.append(list(cmd))
             p = Path(cmd[4])
             observed_paths.append(p)
-            p.write_text("# Stealth Result\n\nRendered content.", encoding="utf-8")
+            p.write_text("# Stealth Result\n\nRendered content of the whole page.", encoding="utf-8")
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         res_default = scrapling_cli.fetch_stealth(
@@ -266,7 +266,7 @@ class TestScraplingCliAdapter(unittest.TestCase):
                     runner=make_runner(
                         0,
                         f"[2026-12-06] INFO: Fetched (200) <GET {bad_url}>",
-                        "# Guide\n\nDetailed explanation of HTTP status codes.",
+                        "# Guide\n\n" + "Detailed explanation of HTTP status codes. " * 12,
                     ),
                     which=lambda _: "/usr/local/bin/scrapling",
                 )
@@ -379,7 +379,7 @@ class TestFirecrawlCliAdapter(unittest.TestCase):
         self.assertIn("Firecrawl content.", res_fetch.content)
         self.assertEqual(
             captured[0][0],
-            ["/opt/homebrew/bin/npx", "-y", "firecrawl-cli@1.2.3", "scrape", "https://example.com/doc"],
+            ["/opt/homebrew/bin/npx", "-y", "firecrawl-cli@1.2.3", "scrape", "https://example.com/doc", "--max-age", "0", "--json"],
         )
         self.assertEqual(captured[0][1].get("stdin"), subprocess.DEVNULL)
 
@@ -634,7 +634,7 @@ class TestOpencliAdapter(unittest.TestCase):
             runner=fake_runner,
             which=lambda _: "/usr/local/bin/opencli",
         )
-        self.assertEqual(recorded_cmds[-1], ["/usr/local/bin/opencli", "zhihu", "question", "123"])
+        self.assertEqual(recorded_cmds[-1], ["/usr/local/bin/opencli", "zhihu", "question", "123", "--limit", "20"])
 
         opencli_adapter.fetch(
             "zhihu",
@@ -1235,6 +1235,7 @@ class TestBskAdapter(unittest.TestCase):
             self.assertEqual(res_uninstalled.action_required, "HUMAN_BROWSER")
             self.assertFalse(res_uninstalled.meta["bsk_installed"])
 
+    @mock.patch.object(bsk_adapter, "_RENDER_WAIT_SEC", 0)
     def test_fetch_active_invokes_bsk_open_and_closes_session_unless_interactive(self) -> None:
         runner_mock = mock.Mock()
         res_missing = bsk_adapter.fetch_active("https://example.com", {}, runner=runner_mock, which=lambda _: None)
@@ -1249,7 +1250,7 @@ class TestBskAdapter(unittest.TestCase):
             captured.append(list(cmd))
             if cmd[1] == "close":
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-            return subprocess.CompletedProcess(cmd, 0, stdout="# Authenticated Page\n\nVisible content.", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="# Authenticated Page\n\n" + "Visible content. " * 60, stderr="")
 
         res_ok = bsk_adapter.fetch_active(
             "https://example.com/member",
@@ -1265,6 +1266,7 @@ class TestBskAdapter(unittest.TestCase):
             [
                 "/usr/local/bin/bsk",
                 "open",
+                "--json",
                 "--no-focus",
                 "--scope",
                 "gather-test",
@@ -1275,7 +1277,8 @@ class TestBskAdapter(unittest.TestCase):
                 "https://example.com/member",
             ],
         )
-        self.assertEqual(captured[1], ["/usr/local/bin/bsk", "close", "--scope", "gather-test"])
+        self.assertEqual(captured[1], ["/usr/local/bin/bsk", "sync", "--json", "--full", "--scope", "gather-test"])
+        self.assertEqual(captured[2], ["/usr/local/bin/bsk", "close", "--scope", "gather-test"])
         self.assertIn("Visible content.", res_ok.content)
 
         # Env var GATHER_BSK_BROWSER is used when cfg['browser'] is empty.
@@ -1285,7 +1288,7 @@ class TestBskAdapter(unittest.TestCase):
             env_captured.append(list(cmd))
             if cmd[1] == "close":
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-            return subprocess.CompletedProcess(cmd, 0, stdout="env page", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="env page " * 120, stderr="")
 
         with mock.patch.dict(os.environ, {"GATHER_BSK_BROWSER": "cafebabe"}, clear=False):
             res_env = bsk_adapter.fetch_active(

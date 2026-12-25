@@ -775,7 +775,7 @@ class _FixtureHandler(http.server.BaseHTTPRequestHandler):
             body = (
                 "<html><head><title>Local Fixture</title></head>"
                 "<body><main><p>This local fixture page has plenty of clean readable text "
-                "for cross-cwd gather CLI verification.</p></main></body></html>"
+                "for cross-cwd gather CLI verification. " + "More body text. " * 30 + "</p></main></body></html>"
             ).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")

@@ -10,7 +10,7 @@ from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import urlparse
 
-from tools.gather.adapters.base import AdapterResult, ErrorCode
+from tools.gather.adapters.base import INTERSTITIAL_MARKERS, AdapterResult, ErrorCode
 
 _SKIP_TAGS = frozenset({"script", "style", "nav", "noscript", "footer"})
 _BLOCK_TAGS = frozenset(
@@ -49,12 +49,6 @@ _BLOCK_TAGS = frozenset(
         "ul",
     }
 )
-_ANTIBOT_MARKERS = (
-    "just a moment...",
-    "cf-browser-verification",
-    "checking your browser",
-    "enable javascript and cookies to continue",
-)
 _PLAIN_MIME_TYPES = frozenset(
     {
         "text/plain",
@@ -64,7 +58,7 @@ _PLAIN_MIME_TYPES = frozenset(
     }
 )
 _DEFAULT_USER_AGENT = "Mozilla/5.0 (compatible; gather/1.0)"
-_MIN_HTML_CHARS = 40
+_MIN_HTML_CHARS = 400
 
 
 class _ReadableHTMLParser(HTMLParser):
@@ -137,7 +131,7 @@ def html_to_text(html: str) -> tuple[str, str]:
 
 def _has_antibot_marker(text: str) -> bool:
     lowered = text.lower()
-    return any(marker in lowered for marker in _ANTIBOT_MARKERS)
+    return any(marker in lowered for marker in INTERSTITIAL_MARKERS)
 
 
 def _decode_bytes(data: bytes, content_type: str) -> str:
@@ -221,6 +215,8 @@ def fetch(
             exc.code == 503 and (cf_mitigated or _has_antibot_marker(err_body))
         ):
             code = ErrorCode.BLOCKED_ANTIBOT
+        elif exc.code in (404, 410):
+            code = ErrorCode.NOT_FOUND
         else:
             code = ErrorCode.EXEC_ERROR
         return AdapterResult(

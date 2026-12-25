@@ -193,7 +193,7 @@ def _render_arxiv_paper(paper: dict[str, Any]) -> str:
         f"- Categories: {', '.join(paper['categories']) if paper['categories'] else 'N/A'}",
         f"- URL: {paper['abs_url']}",
         f"- PDF: {paper['pdf_url']}",
-        f"- HTML: https://arxiv.org/html/{paper['id']}",
+        f"- Full text: `gather fetch https://arxiv.org/html/{paper['id']} --via scrapling_http` (on 404, same command with ar5iv.labs.arxiv.org)",
     ]
     if paper.get("doi"):
         lines.append(f"- DOI: https://doi.org/{paper['doi']}")

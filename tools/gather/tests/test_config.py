@@ -177,6 +177,7 @@ class TestConfigAndAdapterContract(unittest.TestCase):
             "HUMAN_BROWSER_NEEDED",
             "TIMEOUT",
             "EMPTY",
+            "NOT_FOUND",
             "EXEC_ERROR",
             "WRITE_FORBIDDEN",
         }

@@ -598,6 +598,8 @@ def fetch(
         meta: dict[str, Any] = {"url": info.get("webpage_url") or url, "channel": channel}
         if isinstance(info.get("duration"), (int, float)):
             meta["duration_s"] = float(info["duration"])
+        if not transcript and "only available when logged in" in combined_output:
+            meta["warnings"] = [f"Subtitles need a valid {channel} login cookie; log in again and re-export the cookie file"]
         audio_path: str | None = None
         if video:
             raw_videos = sorted(

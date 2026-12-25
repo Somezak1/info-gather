@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.10+">
+  <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.11+">
   <img src="https://img.shields.io/badge/Agents-Claude%20Code%20%7C%20Antigravity%20%7C%20Codex-6f42c1?style=for-the-badge" alt="Agent Compatibility">
   <img src="https://img.shields.io/badge/Channels-12%20Built--in-2ea043?style=for-the-badge" alt="12 Channels">
   <img src="https://img.shields.io/badge/Mode-Strict%20Read--Only-e3b341?style=for-the-badge" alt="Read-Only">
@@ -49,7 +49,7 @@
 | **academic** | 学术联合 | 一键检索论文（先看引用期刊，撞限流自动切预印本） | `openalex` → `arxiv` | 零 Key（可选 `OPENALEX_API_KEY`） | `reference_and_cite` |
 | **arxiv** | 预印本 | 精确 `AND` 检索（空结果自动放宽一次）、抓元数据与摘要 | `arxiv` → `scrapling_http` → `http_basic` | 零 Key | `reference_and_cite` |
 | **openalex** | 期刊/引用 | 查顶会/期刊、被引数、DOI 与 Open Access 链接 | `openalex` → `scrapling_http` → `http_basic` | 零 Key（可选 `OPENALEX_API_KEY`） | `reference_and_cite` |
-| **media** | 开放版权素材 | 检索可商用纪实图/视频（默认剔除非商用/无协议） | `wikimedia` → `nasa` → `internet_archive` → `pexels` | 前三路零 Key（可选 `PEXELS_API_KEY`） | `reusable_*` |
+| **media** | 开放版权素材 | 检索可商用纪实图/视频（默认剔除非商用/无协议） | `wikimedia` → `nasa` → `internet_archive` → `pexels` | 前三路零 Key（可选 `PEXELS_API_KEY`） | `reusable_*`（Internet Archive 是上传者自称，发布前需核实） |
 | **web** | 公开网页 | 先轻后重逐级抓取，支持按域名覆盖路由 | `scrapling_http` → `http_basic` → `scrapling_stealth` → `firecrawl_cli` → `bsk_handoff` | 零 Key（Firecrawl 可选） | `reference_only` |
 | **youtube** | 视频/字幕 | 搜索、原声字幕优先、低清视频/片段抓取、ASR 转写 | `ytdlp` | 零 Key（可选 Cookie） | `reference_only` |
 | **bilibili** | 视频/字幕 | 搜视频、抓 `.srt`/`.vtt` 字幕、评论与音频转写 | `ytdlp` / `opencli` | 专属 Chrome / 可选 Cookie | `reference_only` |
@@ -101,15 +101,15 @@ flowchart LR
 - **强制透明回执**：只要回答涉及抓取的视频，必须附带处理回执表（标题/链接 · 时长 · 处理模式 · 体积/片段/ASR 费用/降级原因）。
 
 ### 2. 版权双桶隔离与 `gather asset` 守门
-- 公开目录（Wikimedia / NASA / Internet Archive / 可选 Pexels）默认过滤 `NonFree` 与 `CC-NC`；NASA 视频自动从 `collection.json` 解析出编码后的直链 HTTPS MP4。
+- 公开目录（Wikimedia / NASA / Internet Archive / 可选 Pexels）默认过滤 `NonFree`、`CC-NC` 与禁止改编的 `CC-ND`；NASA 视频自动从 `collection.json` 解析出编码后的直链 HTTPS MP4。
 - `gather asset` 流式下载限体积（默认 50 MB）并写入同名 `.meta.json`（来源、作者、协议、原始页、SHA-256），存入 `data/gather/media/reusable/`。
 - 私人社媒域名（抖音/小红书/B 站/X/YouTube）即使手动传 `--license CC0` 也会触发 `COPYRIGHT_BLOCKED` 硬拦截，除非显式 `--reference-only` 隔离到 `data/gather/media/reference/`。
 - 与制作类工具解耦：真实世界新闻/历史/科研素材归 `info-gather`，BGM、音效、配音、AI 补镜等成片包装交给独立媒体制作 Skill（如 `media-use`）。
 
 ### 3. 精简任务 Trace 与人工审批迭代闭环
 - 多步调研用 `gather trace start` / `--task <id>` / `gather trace finish` 将分散的十几次命令聚合成一张 **1–2 KB 单行 JSON 复盘卡**（`data/gather/traces/<task_id>.json`）：不存正文和预览，只留渠道统计、查询词、真实回退路线、跳过理由、采纳数与 1 句教训。
-- 累计 50 次运行或单渠道连续失败/降级 3 次时，stdout JSON 自动弹出 `review_suggested`。
-- 运行 `gather review --days 14 --format md` 按「渠道 × 模式 × 适配器」「高失败域名」「视频处理分布」「ASR 费用」「近期任务教训」拆表并给出候选 `routing.toml` 建议；**AI 严禁未经人类批准直接修改 `routing.toml`**。
+- 累计 50 次运行或单渠道连续失败/降级 3 次时，stdout JSON 自动弹出 `review_suggested`，AI 收尾时自己跑一次复盘，最多汇报 3 条。
+- 运行 `gather review --days 14 --format md` 按「渠道 × 模式 × 适配器」「高失败域名」「视频处理分布」「ASR 费用」「近期任务教训」拆表并指出表现差的渠道和域名，由 AI 对照当前配置起草 diff；**AI 严禁未经人类批准直接修改 `routing.toml`**。
 
 ---
 
@@ -159,7 +159,7 @@ gather doctor
 ```bash
 # 搜索与抓取
 gather search x "agent sandbox" --limit 10
-gather search github "(mem0 OR letta OR graphiti) memory" --limit 10
+gather search github "agent memory" --limit 10
 gather search academic "LLM agent memory benchmark" --limit 10
 gather search media "Apollo 11 moon landing" --media-type video --limit 5
 gather fetch "https://example.com/article"
@@ -206,7 +206,7 @@ info-gather/
 │   ├── rights.py                   # 版权归属与双桶校验
 │   ├── telemetry.py                # runs.jsonl / feedback.jsonl / 精简 Trace 与 Review 聚合
 │   ├── adapters/                   # 12 渠道适配器实现
-│   └── tests/                      # 116 项离线单元测试
+│   └── tests/                      # 离线单元测试
 └── docs/
     └── SETUP-AND-USAGE.md          # 完整安装、登录配置与进阶用法手册
 ```

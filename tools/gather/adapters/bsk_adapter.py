@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -20,8 +21,24 @@ _ANTIBOT_RE = re.compile(
 )
 
 
+# `bsk open` returns at the browser `load` event, before script-rendered pages have content.
+_RENDER_WAIT_SEC = 3.0
+# Real snapshots measured 1115+ characters; bot-check, login and loading pages 88-702.
+_MIN_PAGE_CHARS = 900
+
+
 def _elapsed_ms(started_at: float) -> int:
     return int((time.monotonic() - started_at) * 1000)
+
+
+def _page_text(stdout: str | None) -> str:
+    """Return the page snapshot from `bsk --json` output (non-JSON output is used as is)."""
+    raw = (stdout or "").strip()
+    try:
+        observation = json.loads(raw).get("observation") or {}
+    except (json.JSONDecodeError, AttributeError):
+        return raw
+    return str(observation.get("text") or "").strip()
 
 
 def handoff(
@@ -96,6 +113,7 @@ def fetch_active(
     cmd = [
         bin_path,
         "open",
+        "--json",
         "--no-focus",
         "--scope",
         scope,
@@ -198,13 +216,33 @@ def fetch_active(
                 meta={"url": url, "returncode": proc.returncode, "scope": scope},
             )
 
-        if not stdout:
+        meta: dict[str, Any] = {"url": url, "scope": scope}
+        content = _page_text(proc.stdout)
+        time.sleep(_RENDER_WAIT_SEC)
+        try:
+            settled = runner(
+                [bin_path, "sync", "--json", "--full", "--scope", scope],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            rendered = _page_text(settled.stdout) if settled.returncode == 0 else ""
+        except (OSError, subprocess.TimeoutExpired):
+            rendered = ""
+        if rendered:
+            content = rendered
+        elif content:
+            meta["warnings"] = ["bsk could not re-read the rendered page; content may be an early, incomplete snapshot"]
+
+        if len(content) < _MIN_PAGE_CHARS:
             return AdapterResult(
                 ok=False,
                 adapter="bsk",
                 content="",
                 error_code=ErrorCode.EMPTY,
-                error_message="bsk returned empty output",
+                error_message=f"bsk got only {len(content)} characters (bot-check, login or loading page)",
                 duration_ms=_elapsed_ms(started_at),
                 meta={"url": url, "scope": scope},
             )
@@ -212,10 +250,10 @@ def fetch_active(
         return AdapterResult(
             ok=True,
             adapter="bsk",
-            content=stdout,
+            content=content,
             error_code=ErrorCode.OK,
             duration_ms=_elapsed_ms(started_at),
-            meta={"url": url, "scope": scope},
+            meta=meta,
         )
     finally:
         if should_close:
