@@ -854,6 +854,7 @@ class TestGatherCliSubprocess(unittest.TestCase):
                 "python3",
                 "yt-dlp",
                 "ffmpeg",
+                "ffprobe",
                 "scrapling",
                 "opencli",
                 "npx",
