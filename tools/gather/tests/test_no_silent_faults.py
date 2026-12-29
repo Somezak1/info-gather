@@ -271,6 +271,17 @@ class TestNoSilentFaults(unittest.TestCase):
         res = ytdlp_adapter.search("q", 3, {}, runner=lambda *a, **k: _proc('{"id": "a", "ti'), which=_which)
         self.assertEqual(res.error_code, ErrorCode.EXEC_ERROR)
 
+    def test_broken_browser_tab_is_not_used_again(self) -> None:
+        # OpenCLI skips loading an address its tab already shows, so one broken Xiaohongshu tab failed every
+        # search for hours (measured 2026-12-29). Notes have an address of their own and may share the tab.
+        seen: list[list[str]] = []
+        call = {"runner": lambda cmd, **_: (seen.append(cmd), _json([{"title": "t", "text": "t"}]))[1], "which": _which}
+        opencli_adapter.search("xiaohongshu", "q", 3, {}, **call)
+        opencli_adapter.search("x", "q", 3, {}, **call)
+        opencli_adapter.fetch("xiaohongshu", NOTE, {}, **call)
+        self.assertEqual(seen[0][-2:], ["--site-session", "ephemeral"])
+        self.assertFalse([cmd for cmd in seen[1:] if "--site-session" in cmd])
+
     def test_error_bodies_sent_as_success_are_failures(self) -> None:
         for body, code in (
             ({"ok": True, "data": {"code": 429, "msg": "slow down"}}, "RISK_CONTROL"),

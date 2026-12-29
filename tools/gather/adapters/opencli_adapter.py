@@ -814,10 +814,15 @@ def search(
     """Search a channel via `opencli <site> search <query> --limit <n>`."""
     del opts
     count = max(1, int(limit))
+    args = [query, "--limit", str(count)]
+    if CHANNEL_TO_SITE.get(channel.strip().lower()) == "xiaohongshu":
+        # The search always starts on the home page, and OpenCLI does not reload a shared tab that already shows it:
+        # a page that once loaded incompletely would fail every later search. A fresh tab costs no extra time.
+        args += ["--site-session", "ephemeral"]
     return run_command(
         channel,
         "search",
-        [query, "--limit", str(count)],
+        args,
         cfg,
         runner=runner,
         which=which,

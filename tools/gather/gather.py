@@ -270,7 +270,7 @@ def _cmd_doctor(
         (
             "opencli",
             _check_binary(str(opencli_cfg.get("binary") or "opencli")),
-            "npm install -g @jackwener/opencli",
+            "npm install -g @jackwener/opencli@2.1.0  # 2.2.0 fails most X and Bilibili searches",
         ),
         (
             "npx",

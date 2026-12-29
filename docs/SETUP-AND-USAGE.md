@@ -7,7 +7,7 @@
 
 ## 一、1 分钟完成首次浏览器配置（解锁小红书 & X）
 
-`gather` 已经在本机安装好全套 CLI（`opencli 2.0.3`、`scrapling 0.5.2`、`yt-dlp`、`ffmpeg` 等）。为了让 **小红书、X (Twitter)**（以及需要登录态的知乎、B站页面）可以直接稳定读取且不伤主号，只需要在浏览器里做**一次** 1 分钟配置：
+`gather` 已经在本机安装好全套 CLI（`opencli 2.1.0`、`scrapling 0.5.2`、`yt-dlp`、`ffmpeg` 等）。为了让 **小红书、X (Twitter)**（以及需要登录态的知乎、B站页面）可以直接稳定读取且不伤主号，只需要在浏览器里做**一次** 1 分钟配置：
 
 ### 第 1 步：新建一个专门的 Chrome Profile（小号隔离，强烈推荐）
 
@@ -27,7 +27,7 @@
 
 **方式 B — GitHub Releases 手动加载（如果商店访问不便）：**
 
-1. 前往 [jackwener/opencli Releases 页面](https://github.com/jackwener/opencli/releases)，下载最新的 `opencli-extension-v{version}.zip`（当前 `opencli 2.0.3` 对应扩展版本为 `1.0.27`）。
+1. 前往 [jackwener/opencli Releases 页面](https://github.com/jackwener/opencli/releases)，下载最新的 `opencli-extension-v{version}.zip`（`opencli 2.1.0` 实测可用的扩展版本为 `1.0.29`）。
 2. 解压下载好的压缩包。
 3. 在 **调研小号 Chrome** 地址栏打开 `chrome://extensions/`，打开右上角的 **「开发者模式」**。
 4. 点击左上角 **「加载已解压的扩展程序」**，选择刚刚解压出来的扩展目录即可。
@@ -158,7 +158,9 @@ gather prune --days 7 --scope audio
 ### 4. 常见问题与可选组件
 
 - **`opencli` 超时与 `SESSION_BUSY`**：`x` / `xiaohongshu` 通过 `OPENCLI_SITE_SLOTS` 串行复用浏览器槽位。若单次请求超时，`gather` 会先向子进程组发送 `SIGTERM` 再 `SIGKILL` 清理残留进程，并在错误 JSON 中返回 `hint` 与 `retry_after_sec`（约 45s，对应 OpenCLI 守护进程租约 TTL）。若后续请求仍报 `SESSION_BUSY`，可先等待 ~45s 重试，或在确认无其他并发抓取时执行 `opencli daemon status` / `opencli daemon restart`（注意会重启全部站点会话）。
-- **抖音评论扩展**：OpenCLI 2.0.3 官方未内置 `douyin comments`，本仓库提供了只读扩展 [tools/gather/opencli_extras/douyin/comments.js](../tools/gather/opencli_extras/douyin/comments.js) 并已同步至 `~/.opencli/clis/douyin/comments.js`（不遮蔽官方 `detail`/`search`）。换机或重装后执行 `mkdir -p ~/.opencli/clis/douyin && cp tools/gather/opencli_extras/douyin/comments.js ~/.opencli/clis/douyin/comments.js` 即可恢复。
+- **`opencli` 请固定用 2.1.0**：`npm install -g @jackwener/opencli@2.1.0 && opencli daemon restart`。2026-12-29 实测：2.0.3 的小红书搜索经常失败；2.2.0 只要结果里夹着一条它不认识的内容（如广告），就让整次 X / B站搜索失败。升降级会删掉下面的抖音评论扩展，装完要重新复制。
+- **小红书搜索每次都用全新标签页**：`opencli` 不会重新加载网址没变的标签页，页面一旦没加载完整，之后的搜索会一直失败；笔记与评论仍复用同一标签页。
+- **抖音评论扩展**：OpenCLI 2.1.0 官方未内置 `douyin comments`，本仓库提供了只读扩展 [tools/gather/opencli_extras/douyin/comments.js](../tools/gather/opencli_extras/douyin/comments.js) 并已同步至 `~/.opencli/clis/douyin/comments.js`（不遮蔽官方 `detail`/`search`）。换机或重装后执行 `mkdir -p ~/.opencli/clis/douyin && cp tools/gather/opencli_extras/douyin/comments.js ~/.opencli/clis/douyin/comments.js` 即可恢复。
 - **可选安装 `bsk`（`Tencent/BrowserSkill`）**：已安装时可通过 `gather fetch "<url>" --via bsk` 调用 `bsk open --no-focus` 抓取渲染后的页面快照（抓取完成后自动 `bsk close` 释放标签页；遇登录/验证码则保留会话供人工处理）：
   ```bash
   curl -fsSL https://raw.githubusercontent.com/Tencent/BrowserSkill/main/install.sh | sh
