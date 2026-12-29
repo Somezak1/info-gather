@@ -97,7 +97,7 @@ gather doctor
 |---|---|---|
 | 检查环境 | `gather doctor [--fast]` | 检查依赖工具、Cookie 过期与权限、GitHub/Firecrawl/ASR 密钥、浏览器扩展连通性，并逐个核实各平台是否真的登录着（约半分钟；`--fast` 跳过后两项并写明没查） |
 | 查看渠道预设 | `gather presets` | 查看默认必查（`x`, `github`, `douyin`）与预设组合 |
-| 抓取单个链接 | `gather fetch "<url>"` | 自动识别域名并按 `routing.toml` 逐级降级抓取（发生低保真降级时标 `degraded: true`） |
+| 抓取单个链接 | `gather fetch "<url>"` | 自动识别域名并按 `routing.toml` 逐级降级抓取（发生低保真降级时标 `degraded: true`）；网页打开了但自己写着“不存在 / 要登录 / 只给一部分 / 停机”、只有论文摘要或几乎没有文字时，`warnings` 会引用原句提醒；X 长文章会连正文一起抓 |
 | 带评论 / 下载音频 | `gather fetch "<url>" --include comments --audio` | 支持平台（含 B站 / YouTube / 小红书 / 抖音）抓正文+评论；要了评论却没取到（接口报错、平台不支持或评论区关闭）都会写入 `warnings`；只取到前 20 条时正文会写明 |
 | 视频字幕优先 + ASR 转写 | `gather fetch "<url>" --asr [qwen\|scribe\|gemini]` | 默认 `qwen`；**先探 `.vtt`/`.srt` 字幕、无字幕再下音频**；支持 `--force-asr`、`--diarize`、`--cleanup-audio` |
 | 低清视频 / 片段裁切（多模态直看） | `gather fetch "<url>" --video [--clip 00:30-01:45]` | 受 `[adapters.video]` 时长/分辨率/体积阈值保护（默认 ≤5m 短 / 5–15m 先文后画 / ≤480p / ≤50MB）；返回 `media_mode` 回执 |

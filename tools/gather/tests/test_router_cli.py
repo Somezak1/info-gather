@@ -661,7 +661,7 @@ class TestGatherRouterBehavior(unittest.TestCase):
             return AdapterResult(True, "http_basic", "# Raw HTML page", ErrorCode.OK)
 
         def opencli_comments_fail(channel, url, cfg, **opts):
-            cb = opts.get("before_comments_fn")
+            cb = opts.get("before_next_call_fn")
             self.assertTrue(callable(cb))
             cb()
             return AdapterResult(

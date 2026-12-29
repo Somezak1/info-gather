@@ -25,6 +25,7 @@ from tools.gather.adapters import (
     ytdlp_adapter,
 )
 from tools.gather.adapters.base import GARBLED_MIN, AdapterResult, ErrorCode, other_page
+from tools.gather.adapters.page_notices import WEB_ADAPTERS, page_notices
 from tools.gather.config import classify_url
 from tools.gather.guard import RateGuard
 from tools.gather.storage import (
@@ -912,6 +913,9 @@ class GatherRouter:
                 if damaged >= GARBLED_MIN and adapter_name in ("scrapling_stealth", "firecrawl_cli", "bsk"):
                     warnings.append(f"{damaged} characters are shown as \ufffd: the page is damaged, or it shows them on purpose")
 
+                if mode == "fetch" and adapter_name in WEB_ADAPTERS and not last_meta.get("plain"):
+                    warnings.extend(page_notices(res.content, adapter_name, target, "" if moved == "home" else final_url))
+
                 rights_info = rights_mod.infer_channel_rights(channel, final_content, last_meta)
                 degraded = bool(warnings or partial_error is not None)
                 run_ok = partial_error is None
@@ -1277,17 +1281,17 @@ class GatherRouter:
                 fetch_opts["audio_dir"] = (
                     self.data_dir / "audio" / date_dir_from_run_id(run_id)
                 )
-            if adapter_name == "opencli" and include_comments and isinstance(rate_limit, dict):
+            if adapter_name == "opencli" and isinstance(rate_limit, dict):
                 min_i = float(rate_limit.get("min_interval_sec", 0.0))
                 max_i = float(rate_limit.get("max_interval_sec", min_i))
 
-                def _pace_comments() -> bool:
+                def _pace_next_call() -> bool:
                     wait = self.guard.reserve_slot(resolved_channel, min_i, max_i)
                     if wait > 0:
                         self.sleep_fn(wait)
                     return self.guard.check_cooldown(resolved_channel) is None
 
-                fetch_opts["before_comments_fn"] = _pace_comments
+                fetch_opts["before_next_call_fn"] = _pace_next_call
             return fn(resolved_channel, url, cfg, **fetch_opts)
 
         def _post_success(

@@ -142,13 +142,72 @@ class TestNoSilentFaults(unittest.TestCase):
         self.assertWarns_(fetch("https://e.org/"), "home page")
         self.assertWarns_(fetch("https://e.org/en-us/"), "home page")
         self.assertWarns_(fetch("https://e.org/it/"), "home page")
+        self.assertWarns_(fetch("https://e.org/zh/?reason=language"), "home page")
         self.assertIn("redirected to https://e.org/other-topic", self._text(fetch("https://e.org/other-topic")))
-        for elsewhere in ("https://docs.e.org/", "https://e.org/ai/", "https://e.org/it-ops/", "https://e.org/?page_id=5"):
+        for elsewhere in ("https://docs.e.org/", "https://e.org/ai/", "https://e.org/it-ops/", "https://e.org/?page_id=5", "https://e.org/?title=Python"):
             self.assertNotIn("warnings", fetch(elsewhere), elsewhere)
         for same in ("https://www.e.org/2024/article-1/", "http://e.org/2024/Article-1?utm=1"):
             env = fetch(same)
             self.assertNotIn("warnings", env)
             self.assertNotIn("redirected", self._text(env))
+
+    def test_page_that_says_it_is_not_the_content_is_named(self) -> None:
+        nav, article = "[Home](/)\n\n" + "menu " * 150, "A long paragraph of the article. " * 200
+
+        def fetch(body: str, final: str = "https://e.org/a", url: str = "https://e.org/a") -> dict:
+            return self._router(scrapling_http=_scrapling(body, final)).run_fetch(url)
+
+        for line, said in (
+            ("### PAGE NOT FOUND", "not there"),
+            ("抱歉，您要查看的页面不存在或已被删除。", "not there"),
+            ("This post is no longer available", "not there"),
+            ("Sorry, we couldn’t find the page you were looking for.", "not there"),
+            ("The page you requested could not be found.", "not there"),
+            ("We have temporarily taken our systems offline", "cannot be shown"),
+            ("Access Denied", "cannot be shown"),
+            ("You must be logged in to view this page.", "asks for a login"),
+            ("Sign in to see this page", "asks for a login"),
+            ("[Forgot your password?](/reset)", "asks for a login"),
+            ("您需要先登录或注册，然后才能继续。", "asks for a login"),
+            ("注册以查看此面板", "asks for a login"),
+            ("无法找到帖文", "not there"),
+        ):
+            self.assertWarns_(fetch(f"{nav}\n\n{line}\n"), said)
+            self.assertNotIn("warnings", fetch(f"{nav}{article}\n\n{line}\n"), line)  # a side note on a full page
+        for line in ("Member-only story", "Sign in to Continue Reading", "[Purchase PDF](/buy)", "仅可试看部分内容，请付费购买", "You have reached your limit of free articles."):
+            self.assertWarns_(fetch(f"{nav}{article}\n\n{line}\n"), "paying or logged-in readers")
+        for line in ("You have read 1 of your 5 free articles this month.", "Should you upgrade? Keep reading for our tests."):
+            self.assertNotIn("warnings", fetch(f"{nav}{article}\n\n{line}\n"), line)
+        for line in ("Continue Reading", "23 hidden items"):
+            self.assertNotIn("warnings", fetch(f"{article}\n\n## {line}\n"), line)
+            self.assertWarns_(fetch(f"{article}\n\n{line}\n"), "only after a click")
+        for line in ("[Continue reading](/b)", '[Laozi](/w?title=Laozi&redlink=1 "Laozi (page does not exist)") and others', "Log in", "Subscribe to our newsletter", "If the file does not exist, it is created.",
+                     "登录后查看全部评论", "Currently unavailable.", "You must be [logged in](/l) to post a comment.",
+                     "### 403 Forbidden", "This item is not available for store pickup.", "Item: 1 unit available here",
+                     "This event was removed in v3.0", "If make cannot find the file, it stops.", "How to fix a 404 error in your own server and tell "
+                     "visitors that a page does not exist any more, step by step, with examples for every common web server"):
+            self.assertNotIn("warnings", fetch(f"{nav}\n\n{line}\n"), line)
+
+        self.assertWarns_(fetch(article, "https://e.org/top?trk=article_not_found"), "error page")
+        self.assertWarns_(fetch(article, "https://other.e.org/404/index.html"), "error page")
+        self.assertNotIn("warnings", fetch(article, "https://e.org/errors/new", "https://e.org/errors/old"))
+        self.assertNotIn("warnings", fetch(article, "https://e.org/fix-type-error-in-python"))
+        self.assertWarns_(fetch(article, "https://e.org/creator", "https://e.org/posts/1234567"), "without the requested item number")
+        self.assertNotIn("warnings", fetch(article, "https://e.org/posts/title-1234567", "https://e.org/20240515/1234567"))
+        wayback = "https://web.archive.org/web/2024051500000{}/https://e.org/a"
+        self.assertNotIn("warnings", fetch(article, wayback.format(1), wayback.format(0)))
+        self.assertEqual(len(fetch(article, "https://e.org/", "https://e.org/posts/1234567")["warnings"]), 1)  # the home page
+        for head in ("Abstract", "摘要"):
+            self.assertWarns_(fetch(f"{head}\n---\n\n{article}\n\ndoi:10.1/x\n\n+ [Introduction](/other)\n"), "abstract of a paper")
+        for body in ("1. Introduction", "一、引言", "四、结论与展望"):
+            self.assertNotIn("warnings", fetch(f"## Abstract\n\ndoi:10.1/x\n\n{article}\n\n## {body}\n\n{article}"), body)
+        self.assertNotIn("warnings", fetch("这是一篇完整的中文短讯。" * 40))  # 480 characters say a lot in Chinese
+        self.assertWarns_(fetch("[Home](/) " + "word " * 105), "Only 426 characters")
+        self.assertWarns_(fetch(article, url="https://www.reddit.com/r/a/comments/1/b/"), "without them")
+        env = self._router(scrapling_http=lambda *a, **k: AdapterResult(
+            True, "scrapling_http", "404: not found\n", ErrorCode.OK, meta={"plain": True}
+        )).run_fetch("https://e.org/a.txt")
+        self.assertNotIn("warnings", env)  # a file is what it is
 
     # --- less than asked -----------------------------------------------------------------
 
@@ -167,7 +226,7 @@ class TestNoSilentFaults(unittest.TestCase):
             return note
 
         opencli = lambda ch, url, cfg, **o: opencli_adapter.fetch(
-            ch, url, cfg, include_comments=True, before_comments_fn=o["before_comments_fn"], runner=risky, which=_which
+            ch, url, cfg, include_comments=True, before_next_call_fn=o["before_next_call_fn"], runner=risky, which=_which
         )
         router = self._router(opencli=opencli)
         self.assertWarns_(router.run_fetch(NOTE, include_comments=True), "cooldown")
@@ -192,6 +251,46 @@ class TestNoSilentFaults(unittest.TestCase):
         env = self._router(ytdlp=_ytdlp(many)).run_fetch(YT, include_comments=True)
         self.assertNotIn("warnings", env)
         self.assertIn("## Top Comments (30 of 30000)", self._text(env))
+
+    def test_x_article_behind_a_bare_link_is_read_or_named_as_missing(self) -> None:
+        post = {"id": "7", "author": "a", "text": "https://t.co/abc", "has_media": False}
+        reply = {"id": "8", "text": "nice", "has_media": False}
+        article = _json({"ok": True, "data": [{"title": "T", "author": "a", "content": "# One\n\nfirst\n\n- second"}]})
+
+        def fetch(first: dict = post, url: str = "https://x.com/a/status/7", article=article) -> dict:
+            return self._router(opencli=_opencli(thread=_json([first, reply]), article=article)).run_fetch(url)
+
+        text = self._text(env := fetch())
+        self.assertNotIn("warnings", env)
+        self.assertIn("# One\n\nfirst\n\n- second", text)  # paragraphs survive
+        self.assertIn("nice", text)
+        self.assertIn("Code blocks", text)
+        self.assertWarns_(fetch(article=_proc(stderr="boom", returncode=1)), "nothing but a link")
+        self.assertEqual(fetch(article=_json({"ok": False, "error": {"code": "AUTH_REQUIRED"}}))["action_required"], "LOGIN_REQUIRED")
+        for other in ({"text": "look https://t.co/abc"}, {"has_media": True}, {"card": {"title": "Repo"}}):  # nothing hidden there
+            self.assertNotIn("# One", self._text(fetch({**post, **other})), other)
+        self.assertNotIn("# One", self._text(fetch(url="https://x.com/a/status/8")))
+
+        calls = []
+        run = lambda cmd, **_: calls.append(cmd) or article
+        for url, asked in (("https://x.com/a/article/7", "7"), ("https://x.com/i/article/9", "https://x.com/i/article/9")):
+            opencli_adapter.fetch("x", url, {}, runner=run, which=_which)
+            self.assertIn(asked, calls[-1])
+
+        hits = _opencli(search=_json([post, {**reply, "url": "u"}]))
+        text = self._text(self._router(opencli=hits).run_search("x", "q"))
+        self.assertEqual(text.count("shows only a link"), 1)
+
+    def test_platform_text_says_what_is_left_out(self) -> None:
+        note = _opencli(note=_json([{"field": "title", "value": "t"}]), comments=_json([{"text": "c"}]))
+        text = self._text(self._router(opencli=note).run_fetch(NOTE, include_comments=True))
+        self.assertIn("pictures", text)
+        self.assertIn("Replies under a comment", text)
+        answer = _opencli(answer_detail=_json([{"id": "2", "question_title": "Q", "content": "one\n\ntwo"}]))
+        text = self._text(self._router(opencli=answer).run_fetch("https://www.zhihu.com/question/1/answer/2"))
+        self.assertIn("pictures", text)
+        self.assertIn("# Q\n", text)
+        self.assertIn("one\n\ntwo", text)
 
     def test_long_thread_and_capped_searches_say_so(self) -> None:
         posts = _json([{"id": str(i), "text": f"t{i}"} for i in range(50)])
@@ -525,6 +624,9 @@ class TestNoSilentFaults(unittest.TestCase):
         env = fetch(links, "https://e.org/login?next=a")
         self.assertEqual((env["ok"], env["action_required"]), (False, "LOGIN_REQUIRED"))
         self.assertNotIn("warnings", fetch(links))
+        self.assertWarns_(fetch(links + 'paragraph "Log in to view this page"'), "asks for a login")
+        self.assertWarns_(fetch(links + '@e9 button "Continue Reading"'), "only after a click")
+        self.assertNotIn("warnings", fetch(links + '@e9 link "Continue Reading"'))
         self.assertIn("redirected to https://e.org/b", self._text(fetch(links, "https://e.org/b")))
         self.assertFalse(fetch(links + 'heading "Something went wrong and this page crashed!"')["ok"])
         self.assertFalse(fetch(links + 'alert "Something went wrong and this page crashed!"')["ok"])
@@ -631,6 +733,24 @@ class TestNoSilentFaults(unittest.TestCase):
         )
         with mock.patch.dict(os.environ, {"DASHSCOPE_API_KEY": "k"}):
             return self._router(transcribe_fn=fake).run_transcribe(audio)
+
+    def test_failed_conversion_names_the_cause_not_the_banner(self) -> None:
+        said = "ffmpeg version 9 Copyright\n" + "  configuration: --enable-x\n" * 30 + "Output file does not contain any stream"
+        with self.assertRaisesRegex(asr.ASRError, "does not contain any stream"):
+            asr.split_to_mp3_chunks(
+                self.dir / "a.mp4", self.dir, chunk_sec=240, runner=lambda *a, **k: _proc(stderr=said, returncode=1), which=_which
+            )
+
+    def test_output_place_is_checked_before_the_work(self) -> None:
+        (self.dir / "file").write_text("x")
+        for out in (self.dir, self.dir / "file" / "a.md"):
+            shown = io.StringIO()
+            with mock.patch.object(gather.GatherRouter, "run_fetch", side_effect=AssertionError("started")), mock.patch("sys.stdout", shown):
+                code = gather.main(["--data-dir", str(self.dir / "d"), "fetch", "https://e.org/a", "--out", str(out)])
+            self.assertEqual((code, json.loads(shown.getvalue())["ok"]), (1, False))
+        with mock.patch.object(gather.GatherRouter, "run_fetch", return_value={"ok": True}) as run, mock.patch("sys.stdout", io.StringIO()):
+            gather.main(["--data-dir", str(self.dir / "d"), "fetch", "https://e.org/a", "--out", "~/a.md"])
+        self.assertEqual(run.call_args.kwargs["out_path"], Path.home() / "a.md")
 
     def test_transcript_shows_its_gaps(self) -> None:
         said = lambda text: {"output": {"choices": [{"message": {"content": [{"text": text}]}}]}}

@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import time
+from dataclasses import replace
 from typing import Any
 
 from tools.gather.adapters.base import (
@@ -105,6 +106,14 @@ _DEFAULT_SLOT_BACKOFF_SEC = 45
 _TERMINATE_GRACE_SEC = DEFAULT_TERMINATE_GRACE_SEC
 # How many items these verbs return unless told otherwise.
 _DEFAULT_ITEMS = {"comments": 20, "thread": 50}
+# OpenCLI drops these without a word.
+_LEFT_OUT = {
+    "note": "Text only: the pictures or the video of the note are not included, and many notes say the main thing there.",
+    "answer-detail": "Text only: pictures in the answer, if any, are not included.",
+    "article": "Code blocks, embedded posts and link addresses, if any, are not included; `--via bsk` shows them.",
+    "comments": "Replies under a comment are not included.",
+}
+_BARE_LINK_RE = re.compile(r"https://t\.co/\w+")
 _DOUYIN_AWEME_ID_RE = re.compile(r"(?m)^\s*-\s*aweme_id:\s*(\d{16,20})\s*$")
 _STATUS_MSG_KEYS = frozenset({"msg", "message", "status_msg", "err_msg", "reason"})
 _CONTENT_RECORD_KEYS = frozenset(
@@ -346,6 +355,17 @@ def _render_record_lines(idx: int, record: Any) -> list[str]:
     return lines
 
 
+def _explain_x_hit(item: Any) -> Any:
+    """Mark the hits that a reader would take for something else."""
+    if not isinstance(item, dict):
+        return item
+    if "unified_card" in str(item.get("card")):  # X mixes these promoted posts into the hits; they match no search word
+        return {"ad": "likely a paid advert, not a search hit", **item}
+    if _BARE_LINK_RE.fullmatch(str(item.get("text"))) and not item.get("card") and not item.get("has_media"):
+        return {**item, "note": "shows only a link, often to a long article on X; `gather fetch` this url to read it"}
+    return item
+
+
 def _format_opencli_markdown(site: str, verb: str, payload: Any, raw_stdout: str) -> str:
     if payload is None:
         return raw_stdout.strip()
@@ -354,6 +374,8 @@ def _format_opencli_markdown(site: str, verb: str, payload: Any, raw_stdout: str
     if isinstance(target, str):
         return target.strip()
 
+    if verb in ("article", "answer-detail") and isinstance(target, list) and len(target) == 1:
+        target = target[0]  # one long text keeps its paragraphs; the list form below puts everything on one line
     if isinstance(target, list):
         if site == "douyin" and verb == "search":
             # Upstream fills these with a constant 0 because search cards do not carry them.
@@ -363,12 +385,7 @@ def _format_opencli_markdown(site: str, verb: str, payload: Any, raw_stdout: str
                 for item in target
             ]
         if site == "twitter" and verb == "search":
-            # X mixes promoted posts into the hits; they carry this card type and match no search word.
-            ad = {"ad": "likely a paid advert, not a search hit"}
-            target = [
-                {**ad, **item} if isinstance(item, dict) and "unified_card" in str(item.get("card")) else item
-                for item in target
-            ]
+            target = [_explain_x_hit(item) for item in target]
         lines = [f"# OpenCLI {site} {verb}", ""]
         for idx, item in enumerate(target, start=1):
             lines.extend(_render_record_lines(idx, item))
@@ -376,7 +393,7 @@ def _format_opencli_markdown(site: str, verb: str, payload: Any, raw_stdout: str
 
     if isinstance(target, dict):
         title = None
-        for key in ("title", "name", "question", "id"):
+        for key in ("title", "name", "question", "question_title", "id"):
             val = target.get(key)
             if isinstance(val, str) and val.strip():
                 title = " ".join(val.split())
@@ -664,6 +681,9 @@ def run_command(
     if most and isinstance(records, list) and len(records) >= most:
         markdown = f"> Only the first {len(records)} are included; the platform may have more.\n\n{markdown}"
 
+    if norm_verb in _LEFT_OUT:
+        markdown = f"> {_LEFT_OUT[norm_verb]}\n\n{markdown}"
+
     out_meta: dict[str, Any] = {"channel": channel, "site": site, "verb": norm_verb}
     if norm_verb == "search" and payload is not None:
         target_node = payload.get("data", payload) if isinstance(payload, dict) else payload
@@ -702,7 +722,7 @@ def fetch(
     url: str,
     cfg: dict[str, Any],
     include_comments: bool = False,
-    before_comments_fn: Any = None,
+    before_next_call_fn: Any = None,
     runner: Any = subprocess.run,
     which: Any = shutil.which,
     **opts: Any,
@@ -716,6 +736,8 @@ def fetch(
         supports_comments = True
     elif ch in ("x", "twitter"):
         primary_verb = "article" if "/article/" in url.lower() else "thread"
+        if own := re.search(r"\.com/(?!i/)\w+/article/(\d+)", url, re.IGNORECASE):
+            primary_args = [own.group(1)]  # /<user>/article/ holds the id of the post, /i/article/ that of the article
         supports_comments = False
     elif ch == "zhihu":
         if "/answer/" in url.lower():
@@ -762,6 +784,8 @@ def fetch(
         primary.content = (
             "> At most 20 answers, each cut to 200 characters; fetch the /answer/ URLs for full text.\n\n" + primary.content
         )
+    if primary.ok and primary_verb == "thread" and _is_bare_link_post(primary.content, url):
+        return _add_article(channel, url, cfg, primary, before_next_call_fn, runner, which)
     if not primary.ok or not (include_comments and supports_comments):
         return primary
 
@@ -770,7 +794,7 @@ def fetch(
         m_aweme = _DOUYIN_AWEME_ID_RE.search(primary.content)
         if m_aweme:
             comments_args = [m_aweme.group(1)]
-    if callable(before_comments_fn) and before_comments_fn() is False:
+    if callable(before_next_call_fn) and before_next_call_fn() is False:
         primary.meta["comments_error"] = "the channel went into cooldown while waiting, so the comments were not requested"
         return primary
     comments_res = run_command(channel, "comments", comments_args, cfg, runner=runner, which=which)
@@ -800,6 +824,35 @@ def fetch(
         duration_ms=primary.duration_ms + comments_res.duration_ms,
         meta=merged_meta,
     )
+
+
+def _is_bare_link_post(thread: str, url: str) -> bool:
+    """True when the requested post shows nothing but a link: that is how X hands out its long articles."""
+    post_id = re.search(r"/status/(\d+)", url)
+    record = post_id and re.search(
+        rf"(?m)^\d+\. \*\*{_BARE_LINK_RE.pattern}\*\*\n   - id: {post_id.group(1)}\n((?:   - .*(?:\n|$))*)", thread
+    )
+    return bool(record) and "- has_media: True" not in record.group(1) and "   - card: " not in record.group(1)
+
+
+def _add_article(
+    channel: str, url: str, cfg: dict[str, Any], thread: AdapterResult, before_next_call_fn: Any, runner: Any, which: Any
+) -> AdapterResult:
+    """Put the article a bare-link post stands for in front of its thread, or say that it is missing."""
+    if callable(before_next_call_fn) and before_next_call_fn() is False:
+        cause = "the channel went into cooldown while waiting"
+    else:
+        res = run_command(channel, "article", [url], cfg, runner=runner, which=which)
+        if res.error_code in (ErrorCode.RISK_CONTROL, ErrorCode.AUTH_REQUIRED):
+            return res
+        if res.ok:
+            meta = {**thread.meta, "warnings": [*thread.meta.get("warnings", []), *res.meta.get("warnings", [])]}
+            content = f"{res.content}\n\n## Post and replies\n\n{thread.content}"
+            return replace(thread, content=content, duration_ms=thread.duration_ms + res.duration_ms, meta=meta)
+        cause = str(res.error_message)[:200]
+    note = f"The post shows nothing but a link, and what is behind it could not be read: {cause}"
+    thread.meta["warnings"] = [*thread.meta.get("warnings", []), note]
+    return thread
 
 
 def search(

@@ -949,6 +949,12 @@ def main(argv: list[str] | None = None) -> int:
             if getattr(args, flag[2:].replace("-", "_")) and not given:
                 return _emit_exec_error(f"{flag} does nothing without {needed}")
 
+    if getattr(args, "out", None):  # find out now, not after the work is done and paid for
+        args.out = out = args.out.expanduser()
+        place = next(p for p in (out, *out.absolute().parents) if p.exists())
+        if out.is_dir() or (place != out and not place.is_dir()) or not os.access(place, os.W_OK):
+            return _emit_exec_error(f"--out {out} cannot be written")
+
     if cmd == "search" and (args.media_type != "all" or args.allow_noncommercial):
         channel_cfg = policy.get("channels", {}).get(args.channel, {})
         if not {"wikimedia", "nasa", "internet_archive", "pexels"} & set([args.via] if args.via else channel_cfg.get("search_chain", [])):

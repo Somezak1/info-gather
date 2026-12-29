@@ -67,7 +67,9 @@ def other_page(requested: str, final: str) -> str | None:
     if key(requested) == key(final):
         return None
     start, end = urlparse(requested), urlparse(final)
-    is_home = key(requested)[0] == key(final)[0] and not end.query and _HOME_PATH_RE.fullmatch(end.path)
+    # "/?page_id=5" and "/?title=Python" are pages of their own, "/zh/?reason=language" is not
+    names_a_page = re.search(r"\d|(?:^|&)(?:p|q|s|r|id|page|title|article|post|route)=", end.query)
+    is_home = key(requested)[0] == key(final)[0] and not names_a_page and _HOME_PATH_RE.fullmatch(end.path)
     return "home" if is_home and not _HOME_PATH_RE.fullmatch(start.path) else "other"
 
 

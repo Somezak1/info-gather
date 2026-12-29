@@ -527,7 +527,8 @@ def split_to_mp3_chunks(
     proc = runner(cmd, capture_output=True, text=True, timeout=300, check=False)
     if proc.returncode != 0:
         msg = (proc.stderr or proc.stdout or f"ffmpeg exited {proc.returncode}").strip()
-        raise ASRError(f"ffmpeg chunking failed: {msg[:400]}", code="FFMPEG_ERROR")
+        cause = " | ".join(msg.splitlines()[-3:])  # the first lines are ffmpeg's version banner
+        raise ASRError(f"ffmpeg chunking failed: {cause[-400:]}", code="FFMPEG_ERROR")
 
     chunks = sorted(p for p in tmp_dir.glob("chunk_*.mp3") if p.stat().st_size > 0)
     if not chunks:
