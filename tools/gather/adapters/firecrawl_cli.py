@@ -10,6 +10,7 @@ import time
 from typing import Any
 
 from tools.gather.adapters.base import INTERSTITIAL_MARKERS, AdapterResult, ErrorCode, login_redirect, visible_len
+from tools.gather.adapters.scrapling_cli import ESCAPED_RE, altered_note
 
 _DEFAULT_PACKAGE = "firecrawl-cli@latest"
 _MIN_VISIBLE_CHARS = 40  # same floor as the rendered-browser step
@@ -218,53 +219,57 @@ def _run_firecrawl(
             meta=meta,
         )
 
-    content = stdout
-    if stdout.startswith(("{", "[")):
-        try:
-            payload = json.loads(stdout)
-        except json.JSONDecodeError:
-            payload = None
-        page = payload.get("metadata") if isinstance(payload, dict) else None
-        if isinstance(page, dict) and int(page.get("statusCode") or 0) >= 400:
-            payload = {"error": f"HTTP {page['statusCode']}"}  # the site answered with an error page
-        elif isinstance(page, dict) and login_redirect(str(meta.get("url") or ""), str(page.get("url") or "")):
-            payload = {"error": f"Redirected to a login page: {page['url'].split('?')[0]}"}
-        if isinstance(payload, dict) and (payload.get("success") is False or payload.get("error")):
-            err_msg = str(payload.get("error") or combined)
-            code = (
-                ErrorCode.BLOCKED_ANTIBOT
-                if _BLOCKED_OR_QUOTA_RE.search(err_msg)
-                else ErrorCode.EXEC_ERROR
-            )
-            return AdapterResult(
-                ok=False,
-                adapter="firecrawl_cli",
-                content="",
-                error_code=code,
-                error_message=err_msg,
-                duration_ms=_elapsed_ms(started_at),
-                meta=meta,
-            )
-        if subargs[0] == "search" and isinstance(payload, dict) and isinstance(payload.get("data"), dict):
-            payload = {"data": payload["data"].get("web") or []}  # drop the tool adverts sent along
-        if payload is not None:
-            if _is_empty_payload(payload):
-                return AdapterResult(
-                    ok=False,
-                    adapter="firecrawl_cli",
-                    content="",
-                    error_code=ErrorCode.EMPTY,
-                    error_message="firecrawl-cli returned empty payload",
-                    duration_ms=_elapsed_ms(started_at),
-                    meta=meta,
-                )
-            content = _format_json_content(payload, stdout)
-            if subargs and subargs[0] == "search":
-                node = payload.get("data", payload) if isinstance(payload, dict) else payload
-                if isinstance(node, list):
-                    meta = {**meta, "count": len(node)}
-                elif isinstance(node, dict) and isinstance(node.get("web"), list):
-                    meta = {**meta, "count": len(node["web"])}
+    start = re.search(r"^\{", stdout, re.MULTILINE)  # npm may print its own lines before the reply
+    try:
+        payload, _ = json.JSONDecoder().raw_decode(stdout[start.start():] if start else stdout)
+    except json.JSONDecodeError as exc:
+        payload = {"error": f"Reply is not valid JSON ({exc}): {stdout[:200]}"}
+    reply = payload if isinstance(payload, dict) else {}
+    node = reply["data"] if isinstance(reply.get("data"), dict) else reply
+    page = reply.get("metadata") or node.get("metadata")
+    page = page if isinstance(page, dict) else {}
+    status = int(page.get("statusCode") or 0)
+    text = str(reply.get("markdown") or node.get("markdown") or "")
+    scrape = subargs[0] == "scrape"
+    foreign = not text and "markdown" not in node if scrape else "data" not in reply
+    if status >= 400:
+        reply = {"error": f"HTTP {status}"}  # the site answered with an error page
+    elif login_redirect(str(meta.get("url") or ""), str(page.get("url") or ""), text):
+        reply = {"error": f"Redirected to a login page: {page['url'].split('?')[0]}"}
+    elif reply and foreign and not reply.get("error") and not _is_empty_payload(payload):
+        reply = {"error": f"Reply holds no {'page text' if scrape else 'results'}: {stdout[:200]}"}
+    if reply.get("success") is False or reply.get("error"):
+        err_msg = str(reply.get("error") or combined)
+        # A 404 proves nothing here: some sites send it to this service for pages that open in a browser.
+        code = ErrorCode.BLOCKED_ANTIBOT if _BLOCKED_OR_QUOTA_RE.search(err_msg) else ErrorCode.EXEC_ERROR
+        return AdapterResult(
+            ok=False,
+            adapter="firecrawl_cli",
+            content="",
+            error_code=code,
+            error_message=err_msg,
+            duration_ms=_elapsed_ms(started_at),
+            meta=meta,
+        )
+    if page.get("url"):
+        meta = {**meta, "final_url": str(page["url"])}
+    if subargs[0] == "search" and isinstance(reply.get("data"), dict):
+        payload = {"data": reply["data"].get("web") or []}  # drop the tool adverts sent along
+    if _is_empty_payload(payload):
+        return AdapterResult(
+            ok=False,
+            adapter="firecrawl_cli",
+            content="",
+            error_code=ErrorCode.EMPTY,
+            error_message="firecrawl-cli returned empty payload",
+            duration_ms=_elapsed_ms(started_at),
+            meta=meta,
+        )
+    content = _format_json_content(payload, stdout)
+    if subargs[0] == "search":
+        hits = payload.get("data", payload) if isinstance(payload, dict) else payload
+        if isinstance(hits, list):
+            meta = {**meta, "count": len(hits)}
 
     if not content.strip() or (subargs[0] == "scrape" and visible_len(content) < _MIN_VISIBLE_CHARS):
         return AdapterResult(
@@ -276,6 +281,8 @@ def _run_firecrawl(
             duration_ms=_elapsed_ms(started_at),
             meta=meta,
         )
+    if scrape and "html" not in str(page.get("contentType") or "html") and ESCAPED_RE.search(content):
+        meta = {**meta, "warnings": altered_note("read through Firecrawl")}
 
     return AdapterResult(
         ok=True,

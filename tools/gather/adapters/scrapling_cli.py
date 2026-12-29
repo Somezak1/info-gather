@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 
 from tools.gather.adapters import http_basic
 from tools.gather.adapters.base import (
+    GARBLED_MIN,
     INTERSTITIAL_MARKERS as _INTERSTITIAL_MARKERS,
     AdapterResult,
     ErrorCode,
@@ -50,11 +51,44 @@ _SHORT_BODY_LIMIT = 300
 _INTERSTITIAL_BODY_LIMIT = 4000
 # Thinner pages are mostly error, login, loading or bot-check stubs; the rendered-browser step decides.
 _MIN_VISIBLE_CHARS = {"scrapling_http": 400, "scrapling_stealth": 40}
-_JSON_BODY_RE = re.compile(r'\{\s*["}]|\[\s*[\[{"\d\]-]')
+_JSON_BODY_RE = re.compile(r'\{\s*["}].*\}\s*|\[\s*[\[{"\d\]-].*\]\s*', re.DOTALL)  # the end tells it from "[1] a footnote"
+ESCAPED_RE = re.compile(r"\\[_*]")  # the Markdown step writes `max_retries` as `max\_retries`
+_CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
 
 
 def _elapsed_ms(started_at: float) -> int:
     return int((time.monotonic() - started_at) * 1000)
+
+
+_RAW_PATH_RE = re.compile(r"/raw/", re.IGNORECASE)  # paste sites serve plain text there, without a file extension
+
+
+def _looks_plain(url: str) -> bool:
+    path = urlparse(url).path
+    return bool(http_basic.PLAIN_FILE_RE.search(path) or _RAW_PATH_RE.search(path))
+
+
+def altered_note(cause: Any) -> list[str]:
+    return [f"Could not read this file verbatim ({cause}); symbols and indentation may be altered"]
+
+
+def is_converted_file(url: str, body: str) -> bool:
+    """True when `body` reads like a text file that went through the Markdown step, not like a web page."""
+    if _JSON_BODY_RE.fullmatch(body):
+        return True
+    linked, escaped = "](" in body, bool(ESCAPED_RE.search(body))  # practically every web page has a link
+    return (escaped or not linked) if _looks_plain(url) else (escaped and not linked)
+
+
+def _same_text(converted: str, verbatim: str) -> bool:
+    """True when both are the same document, i.e. the second request was not answered with something else."""
+
+    def pairs(text: str) -> list[tuple[str, str]]:  # single words such as "is" stand in every text
+        words = re.findall(r"\w+", text)
+        return list(zip(words, words[1:]))
+
+    sample, known = pairs(converted.replace("\\", ""))[:50], set(pairs(verbatim))
+    return bool(sample) and sum(pair in known for pair in sample) * 2 >= len(sample)
 
 
 def _read_as_is(url: str, cfg: dict[str, Any]) -> tuple[AdapterResult | None, list[str]]:
@@ -65,7 +99,7 @@ def _read_as_is(url: str, cfg: dict[str, Any]) -> tuple[AdapterResult | None, li
     res = http_basic.fetch(url, cfg)
     if res.ok:
         return (replace(res, adapter="scrapling_http"), []) if res.meta.get("plain") else (None, [])
-    return None, [f"Could not read this file verbatim ({res.error_code}); symbols and indentation may be altered"]
+    return None, altered_note(res.error_code)
 
 
 def resolve_binary(cfg: dict[str, Any], which: Any = shutil.which) -> str | None:
@@ -227,8 +261,9 @@ def _run_scrapling(
                 meta={"url": url},
             )
 
+        clean_content = file_content.strip()
         final_urls = _STDIO_FETCHED_URL_RE.findall(combined)
-        if final_urls and login_redirect(url, final_urls[-1]):
+        if final_urls and login_redirect(url, final_urls[-1], clean_content):
             return AdapterResult(
                 ok=False,
                 adapter=adapter_name,
@@ -239,7 +274,6 @@ def _run_scrapling(
                 meta={"url": url},
             )
 
-        clean_content = file_content.strip()
         visible = visible_len(clean_content)
         if visible < _MIN_VISIBLE_CHARS[adapter_name]:
             return AdapterResult(
@@ -258,7 +292,7 @@ def _run_scrapling(
             content=clean_content,
             error_code=ErrorCode.OK,
             duration_ms=_elapsed_ms(started_at),
-            meta={"url": url},
+            meta={"url": url, **({"final_url": final_urls[-1]} if final_urls else {})},
         )
     finally:
         # Always remove temporary markdown output, even on timeout or failure.
@@ -276,7 +310,7 @@ def fetch_http(
     impersonate = str(opts.get("impersonate") or cfg.get("impersonate") or "chrome")
     timeout_sec = max(1, int(opts.get("timeout_sec") or cfg.get("timeout_sec") or 60))
     ai_targeted = bool(opts.get("ai_targeted", cfg.get("ai_targeted", True)))
-    looks_plain = bool(http_basic.PLAIN_FILE_RE.search(urlparse(url).path))
+    looks_plain = _looks_plain(url)
     altered: list[str] = []
     if looks_plain:
         as_is, altered = _read_as_is(url, cfg)
@@ -312,11 +346,30 @@ def fetch_http(
         runner=runner,
         which=which,
     )
-    if res.ok and not looks_plain and _JSON_BODY_RE.match(res.content):
-        as_is, altered = _read_as_is(url, cfg)
-        if as_is is not None:
+    if not res.ok:
+        return res
+    body = res.content
+    # It reads pages as UTF-8 unless the header names a charset, and then drops all text after the first character
+    # that this charset lacks. A browser decodes such pages correctly.
+    garbled = body.count("\ufffd")
+    if garbled >= GARBLED_MIN or (_CJK_RE.search(body) and http_basic.outside_its_charset(url, cfg)):
+        what = f"garbled {garbled} characters" if garbled >= GARBLED_MIN else "may have cut off the text"
+        return replace(
+            res,
+            ok=False,
+            content="",
+            error_code=ErrorCode.EMPTY,
+            error_message=f"scrapling {what} (old text encoding)",
+            meta={"url": url, "browser_next": True},
+        )
+    converted = is_converted_file(url, body)
+    if converted and not looks_plain:
+        as_is, altered = _read_as_is(url, cfg)  # maybe a text file with an unusual address
+        if as_is is not None and _same_text(body, as_is.content):
             return as_is
-    if res.ok and altered:
+        if as_is is not None:
+            altered = altered_note("a direct request got a different answer")
+    if converted and altered:
         res.meta["warnings"] = altered
     return res
 
@@ -368,7 +421,7 @@ def fetch_stealth(
             cmd.extend(["--wait", str(wait_ms)])
         return cmd
 
-    return _run_scrapling(
+    res = _run_scrapling(
         adapter_name="scrapling_stealth",
         url=url,
         cfg=cfg,
@@ -377,3 +430,6 @@ def fetch_stealth(
         runner=runner,
         which=which,
     )
+    if res.ok and is_converted_file(url, res.content):
+        res.meta["warnings"] = altered_note("read through the browser")
+    return res

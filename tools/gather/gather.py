@@ -20,7 +20,7 @@ if str(WORKSPACE_ROOT) not in sys.path:
     sys.path.insert(0, str(WORKSPACE_ROOT))
 
 from tools.gather import asr as asr_mod
-from tools.gather.adapters import github_api, scrapling_cli
+from tools.gather.adapters import github_api, opencli_adapter, scrapling_cli
 from tools.gather.config import DEFAULT_POLICY_PATH, load_policy
 from tools.gather.guard import RateGuard
 from tools.gather.router import GatherRouter, build_default_registry
@@ -187,6 +187,28 @@ def _probe_opencli_daemon(bin_path: str, configured_profile: str, runner: Any = 
     }
 
 
+def _probe_site_logins(
+    bin_path: str, profile: str, runner: Any = subprocess.run, skip: set[str] | None = None
+) -> dict[str, bool | None]:
+    """Ask every platform who is logged in; None means the question failed or was not asked (`skip`)."""
+    logins: dict[str, bool | None] = {}
+    for site in sorted(set(opencli_adapter.CHANNEL_TO_SITE.values())):
+        if site in (skip or set()):
+            logins[site] = None
+            continue
+        cmd = [bin_path, *(["--profile", profile] if profile else []), site, "whoami"]
+        try:
+            proc = runner(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=False)
+            if proc.returncode == 77 or "AUTH_REQUIRED" in f"{proc.stdout}\n{proc.stderr}":  # 77: OpenCLI's "no permission"
+                state = False
+            else:
+                state = (json.loads(proc.stdout or "").get("data") or {}).get("logged_in")
+        except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError, AttributeError):
+            state = None
+        logins[site] = state if isinstance(state, bool) else None
+    return logins
+
+
 def _probe_bsk_daemon(bin_path: str, runner: Any = subprocess.run) -> dict[str, Any]:
     try:
         proc = runner(
@@ -210,7 +232,9 @@ def _probe_bsk_daemon(bin_path: str, runner: Any = subprocess.run) -> dict[str, 
     }
 
 
-def _cmd_doctor(policy: dict[str, Any], *, fast: bool = False) -> dict[str, Any]:
+def _cmd_doctor(
+    policy: dict[str, Any], *, fast: bool = False, runner: Any = subprocess.run, cooling: set[str] | None = None
+) -> dict[str, Any]:
     adapters = policy.get("adapters", {})
     ytdlp_cfg = adapters.get("ytdlp", {})
     scrapling_cfg = adapters.get("scrapling", {})
@@ -232,6 +256,7 @@ def _cmd_doctor(policy: dict[str, Any], *, fast: bool = False) -> dict[str, Any]
             "brew install yt-dlp",
         ),
         ("ffmpeg", _check_binary("ffmpeg"), "brew install ffmpeg"),
+        ("ffprobe", _check_binary("ffprobe"), "brew install ffmpeg"),
         (
             "scrapling",
             scrapling_cli.resolve_binary(scrapling_cfg),
@@ -350,7 +375,8 @@ def _cmd_doctor(policy: dict[str, Any], *, fast: bool = False) -> dict[str, Any]
     if not fast:
         opencli_bin = checks["opencli"]["path"]
         if opencli_bin:
-            oc_status = _probe_opencli_daemon(opencli_bin, str(opencli_cfg.get("profile") or ""))
+            oc_profile = str(opencli_cfg.get("profile") or "").strip()
+            oc_status = _probe_opencli_daemon(opencli_bin, oc_profile, runner=runner)
             daemons["opencli"] = oc_status
             opencli_ok = bool(oc_status.get("ready"))
             if not opencli_ok:
@@ -361,12 +387,26 @@ def _cmd_doctor(policy: dict[str, Any], *, fast: bool = False) -> dict[str, Any]
                 warnings.append(
                     "opencli default profile is not pinned; run `opencli profile use <alias>` or set `[adapters.opencli].profile`"
                 )
+            if opencli_ok:
+                resting = {opencli_adapter.CHANNEL_TO_SITE.get(channel, channel) for channel in cooling or ()}
+                oc_status["logins"] = _probe_site_logins(opencli_bin, oc_profile, runner=runner, skip=resting)
+                for site, state in oc_status["logins"].items():
+                    if state is False:
+                        warnings.append(f"{site}: not logged in; log in inside the dedicated Chrome profile")
+                    elif site in resting:
+                        warnings.append(f"{site}: in cooldown, so its login was not checked")
+                    elif state is None:
+                        warnings.append(f"{site}: login could not be checked; try `opencli {site} whoami`")
+                opencli_ok = all(oc_status["logins"].values())
         bsk_bin = checks["bsk"]["path"]
         if bsk_bin:
-            bsk_status = _probe_bsk_daemon(bsk_bin)
+            bsk_status = _probe_bsk_daemon(bsk_bin, runner=runner)
             daemons["bsk"] = bsk_status
             if not bsk_status.get("ready"):
                 warnings.append("bsk (optional) browser bridge is not connected; check `bsk doctor`")
+
+    else:
+        warnings.append("--fast: browser bridge and platform logins were not checked")
 
     asr_status = asr_mod.provider_status()
     if not asr_status["qwen"]["ready"]:
@@ -804,7 +844,9 @@ def main(argv: list[str] | None = None) -> int:
         return _emit_exec_error(str(exc))
 
     if cmd == "doctor":
-        doc = _cmd_doctor(policy, fast=bool(args.fast))
+        state_db = data_dir / "state.sqlite"
+        cooling = set(RateGuard(state_db).cooldown_status()) if state_db.is_file() else set()
+        doc = _cmd_doctor(policy, fast=bool(args.fast), cooling=cooling)
         _emit_json(doc)
         return 0 if doc.get("ok") else 1
 
@@ -892,6 +934,25 @@ def main(argv: list[str] | None = None) -> int:
                 }
             )
         return 0
+
+    if getattr(args, "diarize", False) and args.asr not in ("scribe", "gemini"):
+        return _emit_exec_error("--diarize needs --asr scribe or --asr gemini; the default provider has no speaker labels")
+
+    if cmd == "fetch":  # an option that would do nothing is a mistake in the call, not something to skip quietly
+        for flag, needed, given in (
+            ("--force-asr", "--asr", args.asr),
+            ("--cleanup-audio", "--asr", args.asr),
+            ("--force-video", "--video", args.video or args.clip),
+            ("--max-height", "--video", args.video or args.clip),
+            ("--max-mb", "--video", args.video or args.clip),
+        ):
+            if getattr(args, flag[2:].replace("-", "_")) and not given:
+                return _emit_exec_error(f"{flag} does nothing without {needed}")
+
+    if cmd == "search" and (args.media_type != "all" or args.allow_noncommercial):
+        channel_cfg = policy.get("channels", {}).get(args.channel, {})
+        if not {"wikimedia", "nasa", "internet_archive", "pexels"} & set([args.via] if args.via else channel_cfg.get("search_chain", [])):
+            return _emit_exec_error("--media-type and --allow-noncommercial only work with `gather search media`")
 
     router = GatherRouter(
         policy=policy,

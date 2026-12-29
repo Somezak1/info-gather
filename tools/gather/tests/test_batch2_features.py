@@ -437,11 +437,15 @@ class TestTieredVideoModeAndTransparency(unittest.TestCase):
             self.assertEqual(r_dir["rights"]["usage_rights"], "reference_only")
             self.assertIn("- Media Mode: 直看视频 (direct_video)", Path(r_dir["output_path"]).read_text(encoding="utf-8"))
 
-            # 2. text_then_video (with clip)
+            # 2. text_then_video (subtitles plus clip); a clip without any text must not claim that text was read
+            r_clip = router.run_fetch("https://www.youtube.com/watch?v=v2", clip="00:10-00:40")
+            self.assertEqual(r_clip["media_mode"]["mode"], "direct_video")
+            state["sub"] = "字幕"
             r_both = router.run_fetch("https://www.youtube.com/watch?v=v2", clip="00:10-00:40")
             self.assertTrue(r_both["ok"])
             self.assertEqual(r_both["media_mode"]["mode"], "text_then_video")
             self.assertEqual(r_both["media_mode"]["label_zh"], "先文后画")
+            state["sub"] = ""
 
             # 3. text_asr
             r_asr = router.run_fetch("https://www.youtube.com/watch?v=v3", asr="qwen")

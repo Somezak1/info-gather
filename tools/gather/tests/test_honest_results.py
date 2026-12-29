@@ -47,6 +47,9 @@ class TestHonestResults(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)
+        offline = mock.patch.object(http_basic.urllib.request, "urlopen", side_effect=http_basic.urllib.error.URLError("offline test"))
+        offline.start()
+        self.addCleanup(offline.stop)
 
     def _router(self, **adapters) -> GatherRouter:
         registry = {name: {"fetch": fn, "search": fn} for name, fn in adapters.items()}
@@ -267,7 +270,7 @@ class TestHonestResults(unittest.TestCase):
         page = {"markdown": "This page explains what it means when a server returned a 500", "metadata": {"statusCode": 500}}
         self.assertEqual(run(scrape, json.dumps(page)).error_message, "HTTP 500")
         self.assertTrue(run(scrape, json.dumps({**page, "metadata": {"statusCode": 200}})).ok)
-        self.assertTrue(run(search, "1. Making sure you're not a bot!\n2. real hit").ok)
+        self.assertTrue(run(search, json.dumps({"data": {"web": [{"title": "Making sure you're not a bot!", "url": "u"}]}})).ok)
 
     def test_basic_http_reports_dead_links_and_stub_pages(self) -> None:
         def opener(req, timeout):
@@ -286,6 +289,11 @@ class TestHonestResults(unittest.TestCase):
             ("https://e.org/users/sign_in", True),
             ("https://accounts.e.org/ServiceLogin", True),
             ("https://e.org/user-login", True),
+            ("https://sso.e.org/SSOLogin", True),
+            ("https://e.org/usersignin", True),
+            ("https://e.org/blog-login", True),
+            ("https://e.org/docs/redesign-in", False),
+            ("https://e.org/api/analogin.html", False),
             ("https://e.org/index.php/Special:UserLogin", True),
             ("https://e.org/session/new", True),
             ("https://e.org/oauth2/v1/authorize?client=1", True),
@@ -294,8 +302,10 @@ class TestHonestResults(unittest.TestCase):
             ("https://e.org/settings/how-to-fix-login-errors", False),
         ):
             with self.subTest(final=final):
-                self.assertEqual(login_redirect("https://e.org/settings", final), blocked)
-        self.assertFalse(login_redirect("https://e.org/login", "https://e.org/login"))  # asked for that page
+                self.assertEqual(login_redirect("https://e.org/settings", final, page), blocked)
+        self.assertFalse(login_redirect("https://e.org/login", "https://e.org/login", page))  # asked for that page
+        self.assertFalse(login_redirect("https://e.org/a", "https://e.org/wiki/Login", page * 5))  # an article about logins
+        self.assertFalse(login_redirect("https://e.org/a", "https://e.org/blog/design-in", page))
 
         def runner(cmd, **_):
             Path(cmd[4]).write_text(page, encoding="utf-8")

@@ -306,7 +306,7 @@ class TestASRProviders(unittest.TestCase):
             self.assertTrue(res.ok, res.error)
             self.assertEqual(res.status, "ok")
             self.assertEqual(res.chunks, 3)
-            self.assertEqual(res.text, "text-FAKE_MP3_0\n\ntext-FAKE_MP3_2")
+            self.assertEqual(res.text, "text-FAKE_MP3_0\n\n[part 2 of 3: no speech recognised]\n\ntext-FAKE_MP3_2")
             self.assertEqual(res.input_tokens, 2000)
             self.assertEqual(res.output_tokens, 400)
             expected_cny = (2000 / 1e6) * 0.8 + (400 / 1e6) * 2.7

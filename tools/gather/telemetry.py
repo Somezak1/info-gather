@@ -768,6 +768,20 @@ def _summarize_asr(runs: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _counted_attempts(run: dict[str, Any]) -> list[dict[str, Any]]:
+    """Attempts to count in the review, so that a failed run can never look like a success."""
+    attempts = [a for a in run.get("attempts") or [] if isinstance(a, dict)]
+    if run.get("ok") is not False:
+        return attempts
+    code = str((run.get("error") or {}).get("code") or "FAILED")
+    if not attempts:  # e.g. an active cooldown
+        return [{"adapter": "(stopped before any call)", "status": "failed", "error_code": code}]
+    if attempts[-1].get("status") == "ok":  # the page came, but the requested video or transcript did not
+        part = {"ASR_FAILED": "(transcription)", "VIDEO_FAILED": "(video download)"}.get(code, "(follow-up step)")
+        return [*attempts, {"adapter": part, "status": "failed", "error_code": code}]
+    return attempts
+
+
 def summarize_review(
     runs_path: Path,
     feedback_path: Path,
@@ -785,12 +799,7 @@ def summarize_review(
     buckets: dict[tuple[str, str], dict[str, Any]] = {}
     for run in runs:
         run_channel = str(run.get("channel") or "unknown")
-        attempts = run.get("attempts")
-        if not isinstance(attempts, list):
-            continue
-        for attempt in attempts:
-            if not isinstance(attempt, dict):
-                continue
+        for attempt in _counted_attempts(run):
             channel = str(attempt.get("channel") or run_channel)
             adapter = str(attempt.get("adapter") or "unknown")
             key = (channel, adapter)
@@ -888,15 +897,10 @@ def _summarize_by_mode(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for run in runs:
         run_channel = str(run.get("channel") or "unknown")
         run_mode = str(run.get("mode") or "unknown")
-        run_degraded = bool(run.get("degraded"))
+        run_degraded = bool(run.get("degraded")) and run.get("ok") is not False  # a failed stage has its own row
         run_adapter = str(run.get("adapter_used") or "")
         run_chars = run.get("chars")
-        attempts = run.get("attempts")
-        if not isinstance(attempts, list):
-            continue
-        for attempt in attempts:
-            if not isinstance(attempt, dict):
-                continue
+        for attempt in _counted_attempts(run):
             ch = str(attempt.get("channel") or run_channel)
             ad = str(attempt.get("adapter") or "unknown")
             key = (ch, run_mode, ad)
@@ -958,11 +962,9 @@ def _summarize_domain_hotspots(runs: list[dict[str, Any]], *, limit: int = 15) -
         if not host:
             continue
         run_channel = str(run.get("channel") or "unknown")
-        run_degraded = bool(run.get("degraded"))
+        run_degraded = bool(run.get("degraded")) and run.get("ok") is not False  # a failed stage has its own row
         run_adapter = str(run.get("adapter_used") or "")
-        for attempt in run.get("attempts") or []:
-            if not isinstance(attempt, dict):
-                continue
+        for attempt in _counted_attempts(run):
             outcome, code = _classify_attempt(attempt)
             if outcome == "skipped_not_installed":
                 continue
@@ -1020,6 +1022,9 @@ def _build_policy_suggestions(
     domain_hotspots: list[dict[str, Any]],
 ) -> list[dict[str, str]]:
     suggestions: list[dict[str, str]] = []
+    # Rows named "(...)" are stages, not adapters, so no change to routing.toml can help them.
+    by_mode = [r for r in by_mode if not r["adapter"].startswith("(")]
+    domain_hotspots = [h for h in domain_hotspots if not h["adapter"].startswith("(")]
     groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for row in by_mode:
         groups.setdefault((row["channel"], row["mode"]), []).append(row)

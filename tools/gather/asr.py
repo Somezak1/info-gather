@@ -151,6 +151,7 @@ class ASRResult:
     cost_cny: float = 0.0
     cost_usd: float = 0.0
     error: str | None = None
+    gaps: list[str] = field(default_factory=list)
     extra: dict[str, Any] = field(default_factory=dict)
 
     def to_summary(self) -> dict[str, Any]:
@@ -179,7 +180,7 @@ def provider_status() -> dict[str, dict[str, Any]]:
     for name, spec in PROVIDER_SPECS.items():
         env_var = spec["env_var"]
         out[name] = {
-            "ready": bool(os.environ.get(env_var)),
+            "ready": bool(os.environ.get(env_var, "").strip()),
             "model": spec["model"],
             "env_var": env_var,
             "default": name == DEFAULT_PROVIDER,
@@ -592,6 +593,15 @@ def _default_http_multipart(
         raise ASRError(f"Network error: {exc}", code="NETWORK_ERROR") from exc
 
 
+def _join_chunks(texts: list[str]) -> tuple[str, list[str]]:
+    """Join chunk transcripts and mark chunks without text, so that a gap cannot pass as continuous speech."""
+    if not any(texts):
+        return "", []
+    silent = [i for i, text in enumerate(texts, start=1) if not text]
+    parts = [text or f"[part {i} of {len(texts)}: no speech recognised]" for i, text in enumerate(texts, start=1)]
+    return "\n\n".join(parts), [f"No speech recognised in audio part {i} of {len(texts)}" for i in silent]
+
+
 def _transcribe_qwen_chunk(
     chunk: Path,
     *,
@@ -636,6 +646,8 @@ def _transcribe_qwen_chunk(
                 text = "".join(str(c.get("text") or "") for c in content if isinstance(c, dict))
             else:
                 text = str(content)
+        elif inner.get("choices") != [] or not res.get("usage"):  # billed but without choices means no speech
+            raise ASRError(f"Unexpected reply from the ASR service: {str(res)[:200]}", code="BAD_REPLY")
     usage = res.get("usage") or {}
     in_tok = int(usage.get("input_tokens") or 0)
     out_tok = int(usage.get("output_tokens") or 0)
@@ -690,9 +702,11 @@ def _transcribe_scribe_chunk(
                 time.sleep(2.0 * (attempt + 1))
                 continue
             raise
+    if not isinstance(res.get("text"), str):
+        raise ASRError(f"Unexpected reply from the ASR service: {str(res)[:200]}", code="BAD_REPLY")
     if diarize:
         return _format_scribe_diarized(res)
-    return str(res.get("text") or "").strip()
+    return res["text"].strip()
 
 
 def _default_gemini_upload(chunk: Path, api_key: str, timeout: int = 120) -> tuple[str, str]:
@@ -783,14 +797,19 @@ def _transcribe_gemini_chunk(
                     continue
                 raise
 
+        steps, usage = res.get("steps"), res.get("usage") or {}
+        no_speech = (  # then the steps are left out
+            steps is None and usage and not usage.get("total_output_tokens") and res.get("status") in (None, "completed")
+        )
+        if res.get("error") or not (isinstance(steps, list) or no_speech):
+            raise ASRError(f"Unexpected reply from the ASR service: {str(res)[:200]}", code="BAD_REPLY")
         parts = [
             str(item["text"])
-            for step in (res.get("steps") or [])
+            for step in steps or []
             if isinstance(step, dict)
             for item in (step.get("content") or [])
             if isinstance(item, dict) and item.get("text")
         ]
-        usage = res.get("usage") or {}
         in_tok = int(usage.get("total_input_tokens") or 0)
         out_tok = int(usage.get("total_output_tokens") or 0)
         return ("".join(parts).strip(), in_tok, out_tok)
@@ -851,6 +870,9 @@ def transcribe_file(
         )
 
     duration_s = probe_duration_s(src, runner=runner, which=which)
+    length_note = [] if duration_s > 0 else ["The length of the audio is unknown (ffprobe failed)"]
+    if length_note and prov == "scribe":
+        length_note[0] += "; it is billed by length, so the cost shown is wrong"
     timeout = int(asr_cfg.get("timeout_sec", 180))
     silence_split = bool(asr_cfg.get("silence_split", True))
     silence_noise = str(asr_cfg.get("silence_noise_db") or _DEFAULT_SILENCE_NOISE)
@@ -900,20 +922,20 @@ def transcribe_file(
                     ) as pool:
                         chunk_outs = list(pool.map(_one, chunks))
 
-                texts = [t for t, _, _, ok_sp in chunk_outs if ok_sp and t]
+                joined, gaps = _join_chunks([t if ok_sp else "" for t, _, _, ok_sp in chunk_outs])
                 in_tok = sum(i for _, i, _, _ in chunk_outs)
                 out_tok = sum(o for _, _, o, _ in chunk_outs)
                 cost_cny = (in_tok / 1e6) * _QWEN_IN_CNY_PER_M + (
                     out_tok / 1e6
                 ) * _QWEN_OUT_CNY_PER_M
                 cost_usd = cost_cny / FX_USD_CNY
-                joined = "\n\n".join(texts).strip()
                 return ASRResult(
                     ok=True,
                     provider=prov,
                     model=model,
                     status="ok" if joined else "no_speech",
                     text=joined,
+                    gaps=[*length_note, *gaps],
                     duration_s=duration_s,
                     chunks=len(chunks),
                     latency_ms=int((time.monotonic() - started_at) * 1000),
@@ -939,7 +961,7 @@ def transcribe_file(
                     )
                     for ch in chunks
                 ]
-                joined = "\n\n".join(t for t in texts if t).strip()
+                joined, gaps = _join_chunks(texts)
                 cost_usd = (duration_s / 3600.0) * _SCRIBE_USD_PER_HR
                 return ASRResult(
                     ok=True,
@@ -947,6 +969,7 @@ def transcribe_file(
                     model=model,
                     status="ok" if joined else "no_speech",
                     text=joined,
+                    gaps=[*length_note, *gaps],
                     duration_s=duration_s,
                     chunks=len(chunks),
                     latency_ms=int((time.monotonic() - started_at) * 1000),
@@ -975,11 +998,10 @@ def transcribe_file(
                     delete_fn=gemini_delete,
                     timeout=timeout,
                 )
-                if t:
-                    texts.append(t)
+                texts.append(t)
                 in_tok += i_t
                 out_tok += o_t
-            joined = "\n\n".join(texts).strip()
+            joined, gaps = _join_chunks(texts)
             cost_usd = (in_tok / 1e6) * _GEMINI_IN_USD_PER_M + (
                 out_tok / 1e6
             ) * _GEMINI_OUT_USD_PER_M
@@ -989,6 +1011,7 @@ def transcribe_file(
                 model=model,
                 status="ok" if joined else "no_speech",
                 text=joined,
+                gaps=[*length_note, *gaps],
                 duration_s=duration_s,
                 chunks=len(chunks),
                 latency_ms=int((time.monotonic() - started_at) * 1000),

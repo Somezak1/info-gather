@@ -44,7 +44,7 @@ _RESTRICTED_RE = re.compile(
     r"|(?<![a-z0-9])nd(?![a-z0-9])|no[\s_-]*deriv",  # no-derivatives forbids the editing assets are gathered for
     re.IGNORECASE,
 )
-_NONCOMMERCIAL_RE = re.compile(r"\bcc[\s_-]*by[\s_-]*(?:[a-z-]+-)?nc\b|non[\s_-]*commercial", re.IGNORECASE)
+_NONCOMMERCIAL_RE = re.compile(r"(?<![a-z0-9])cc(?![a-z0-9])[\s\S]*(?<![a-z0-9])nc(?![a-z])|non[\s_-]*commercial", re.IGNORECASE)
 
 
 def is_private_creator_url(url: str) -> bool:

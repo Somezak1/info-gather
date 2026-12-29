@@ -24,7 +24,7 @@ from tools.gather.adapters import (
     scrapling_cli,
     ytdlp_adapter,
 )
-from tools.gather.adapters.base import AdapterResult, ErrorCode
+from tools.gather.adapters.base import GARBLED_MIN, AdapterResult, ErrorCode, other_page
 from tools.gather.config import classify_url
 from tools.gather.guard import RateGuard
 from tools.gather.storage import (
@@ -105,7 +105,7 @@ _QUEUE_RETRY_SEC = 45
 
 def _is_unreadable(text: str) -> bool:
     """PDF/binary bytes or wrongly decoded text that a later adapter may still read."""
-    is_pdf = re.match(r"(?:# .*\n\nSource: .*\n\n)?%PDF-\d", text)  # raw, or under the http_basic header
+    is_pdf = re.match(r"\ufeff?(?:# .*\n\nSource: .*\n\n)?%PDF-\d", text)  # raw, or under the http_basic header
     return bool(is_pdf) or text[:4000].count("\ufffd") > 40
 
 
@@ -367,23 +367,33 @@ class GatherRouter:
         self,
         attempts: list[dict[str, Any]],
         adapter_used: str,
+        mode: str = "fetch",
     ) -> list[str]:
+        """Name every earlier tool whose absence or failure makes this result different from the intended one."""
         used_label, used_rank = self._adapter_fidelity(adapter_used)
         if not used_label:
             return []
         notes: list[str] = []
         for prev in attempts[:-1]:
-            if prev.get("status") == "skipped_not_installed":
-                continue
             prev_adapter = str(prev.get("adapter") or "")
             prev_label, prev_rank = self._adapter_fidelity(prev_adapter)
+            if prev.get("status") == "skipped_not_installed":
+                if prev_rank >= used_rank:
+                    notes.append(f"{prev_adapter} is not installed or has no key; {adapter_used} was used instead")
+                continue
+            code = prev.get("error_code") or "FAILED"
+            detail = str(prev.get("message") or "").strip().splitlines()[0] if prev.get("message") else ""
+            suffix = f": {detail[:160]}" if detail else ""
             if prev_label and prev_rank > used_rank:
-                code = prev.get("error_code") or "FAILED"
-                detail = str(prev.get("message") or "").strip().splitlines()[0] if prev.get("message") else ""
-                suffix = f": {detail[:160]}" if detail else ""
                 notes.append(
                     f"Degraded from {prev_adapter} ({prev_label}, {code}) to {adapter_used} ({used_label}){suffix}"
                 )
+            elif mode == "search" and code != ErrorCode.EMPTY.value:
+                # Each search source holds different items, so an unanswered one is a gap even at equal fidelity.
+                notes.append(f"{prev_adapter} failed ({code}){suffix}; these results come from {adapter_used} only")
+            elif mode == "fetch" and prev_rank == used_rank == _FIDELITY_RANK["high"]:
+                # Two platform tools never return the same parts, e.g. only one of them reads subtitles.
+                notes.append(f"{prev_adapter} failed ({code}){suffix}; {adapter_used} was used and may lack subtitles or comments")
         return notes
 
     def _video_policy(self) -> dict[str, Any]:
@@ -428,7 +438,7 @@ class GatherRouter:
         asr_status = str((asr_summary or {}).get("status") or "").lower()
         asr_ok = bool((asr_summary or {}).get("ok")) and asr_status in {"ok", "no_speech"}
         dur_label = f"{round(duration_s, 1)}s" if duration_s is not None else "unknown duration"
-        if video_path and (clip or asr_ok or (had_subtitles and tier != "short")):
+        if video_path and ((asr_ok and asr_status == "ok") or (had_subtitles and (clip or tier != "short"))):
             mode = "text_then_video"
             extra = f", clip {clip}" if clip else ""
             size_part = f", {video_mb} MB" if video_mb is not None else ""
@@ -436,8 +446,9 @@ class GatherRouter:
         elif video_path:
             mode = "direct_video"
             size_part = f" ({video_mb} MB)" if video_mb is not None else ""
-            sub_part = "; subtitles also saved" if had_subtitles else ""
-            reason = f"{dur_label} ({tier}); downloaded low-res video{size_part} for direct multimodal read{sub_part}"
+            sub_part = "; subtitles also saved" if had_subtitles else "; no text available"
+            extra = f", clip {clip} only" if clip else ""
+            reason = f"{dur_label} ({tier}); downloaded video{size_part}{extra} for direct multimodal read{sub_part}"
         elif asr_ok:
             mode = "text_asr"
             prov = (asr_summary or {}).get("provider") or "asr"
@@ -836,6 +847,9 @@ class GatherRouter:
             )
             if retryable is None and last_meta.get("retry_after_sec") is not None:
                 retryable = (attempts[-1], last_meta)
+            if last_meta.get("browser_next") and "scrapling_stealth" in (rest := chain[len(attempts):]):
+                rest.remove("scrapling_stealth")  # unlike http_basic, the browser keeps links and headings
+                chain[len(attempts):] = ["scrapling_stealth", *rest]
 
             if res.ok:
                 final_content = res.content
@@ -845,15 +859,7 @@ class GatherRouter:
                 video_path: str | None = str(video_path_raw) if video_path_raw else None
                 asr_summary: dict[str, Any] | None = None
                 media_mode: dict[str, Any] | None = None
-                warnings: list[str] = self._detect_fallback_degradation(attempts, adapter_name)
-                if mode == "search" and not warnings:
-                    # Each search source holds different items, so an unanswered one is a gap even at equal fidelity.
-                    warnings = [
-                        f"{a['adapter']} could not be searched ({a['error_code']}): {str(a['message'] or '')[:160]}; "
-                        f"these results come from {adapter_name} only"
-                        for a in attempts[:-1]
-                        if a["status"] != "skipped_not_installed" and a["error_code"] != ErrorCode.EMPTY.value
-                    ]
+                warnings: list[str] = self._detect_fallback_degradation(attempts, adapter_name, mode)
                 warnings.extend(last_meta.get("warnings") or [])
                 partial_error: dict[str, Any] | None = None
                 partial_status = "partial_media_failed"
@@ -883,6 +889,28 @@ class GatherRouter:
                         f"{final_content.rstrip()}\n\n## Comments\n\n"
                         f"_Failed to fetch comments: {comments_err[:200]}_\n"
                     )
+                if (
+                    (run_params or {}).get("include") == "comments"
+                    and last_meta.get("verb") != "thread"  # a thread already contains its replies
+                    and last_meta.get("kind") not in ("issue", "pull")  # GitHub always sends them and names gaps itself
+                    and not re.search(r"(?m)^## (?:Top )?Comments", final_content)
+                ):
+                    warnings.append(
+                        f"Comments were requested but {adapter_name} returned none (switched off, not supported for this page, or failed)"
+                        if adapter_name in ("opencli", "ytdlp")
+                        else f"{adapter_name} cannot fetch comments separately; only those in the page text, if any, are included"
+                    )
+
+                final_url = str(last_meta.get("final_url") or "")
+                moved = other_page(target, final_url) if mode == "fetch" and final_url else None
+                if moved is not None:
+                    final_content = f"> The requested address redirected to {final_url}\n\n{final_content}"
+                    if moved == "home":
+                        warnings.append(f"The site sent its home page ({final_url}) instead of the requested page")
+
+                damaged = final_content.count("\ufffd")
+                if damaged >= GARBLED_MIN and adapter_name in ("scrapling_stealth", "firecrawl_cli", "bsk"):
+                    warnings.append(f"{damaged} characters are shown as \ufffd: the page is damaged, or it shows them on purpose")
 
                 rights_info = rights_mod.infer_channel_rights(channel, final_content, last_meta)
                 degraded = bool(warnings or partial_error is not None)
@@ -959,6 +987,7 @@ class GatherRouter:
                     review_suggested=review_suggested,
                     degraded=degraded,
                     warnings=warnings or None,
+                    item_count=item_count,
                 )
 
             terminal = _TERMINAL_ERROR_ACTIONS.get(res.error_code)
@@ -1252,10 +1281,11 @@ class GatherRouter:
                 min_i = float(rate_limit.get("min_interval_sec", 0.0))
                 max_i = float(rate_limit.get("max_interval_sec", min_i))
 
-                def _pace_comments() -> None:
+                def _pace_comments() -> bool:
                     wait = self.guard.reserve_slot(resolved_channel, min_i, max_i)
                     if wait > 0:
                         self.sleep_fn(wait)
+                    return self.guard.check_cooldown(resolved_channel) is None
 
                 fetch_opts["before_comments_fn"] = _pace_comments
             return fn(resolved_channel, url, cfg, **fetch_opts)
@@ -1320,6 +1350,7 @@ class GatherRouter:
                             cfg=asr_cfg,
                         )
                         asr_summary = asr_res.to_summary()
+                        extra_warnings.extend(asr_res.gaps)
                         if asr_res.ok:
                             content = asr_mod.inject_transcript(
                                 content,
@@ -1361,6 +1392,8 @@ class GatherRouter:
             if duration_s is None:
                 duration_s = ytdlp_adapter.parse_duration_from_markdown(content)
 
+            if want_video and max_height is not None and resolved_channel.lower() == "douyin" and not norm_clip:
+                extra_warnings.append("--max-height has no effect on Douyin; the video comes in its original size")
             if want_video:
                 medium_max = vp["medium_max_sec"]
                 if duration_s is not None and duration_s > medium_max and not norm_clip and not force_video:
@@ -1380,6 +1413,10 @@ class GatherRouter:
                         clip=norm_clip,
                         primary_adapter=adapter_name,
                     )
+                    if video_path and norm_clip and duration_s is not None:
+                        clip_end = ytdlp_adapter.parse_clip_range(norm_clip)[1]
+                        if clip_end > duration_s + 1:
+                            extra_warnings.append(f"Clip {norm_clip} ends after the video ({round(duration_s)}s); the clip is shorter")
                     if video_path:
                         size_tag = f" ({video_mb} MB)" if video_mb is not None else ""
                         content = _inject_meta_line(content, "Video", f"{video_path}{size_tag}")
@@ -1528,7 +1565,7 @@ class GatherRouter:
                 asr=summary,
             )
 
-        warnings: list[str] = []
+        warnings: list[str] = list(asr_res.gaps)
         cleaned = False
         if cleanup_audio:
             cleaned = self._cleanup_audio_file(src, restrict_to_audio_root=True)
@@ -1544,7 +1581,7 @@ class GatherRouter:
             f"# {src.stem}\n\n"
             f"- Audio: {audio_line}\n"
             f"- ASR: {asr_res.provider} ({asr_res.model})\n"
-            f"- Duration: {round(asr_res.duration_s, 1)}s\n"
+            f"- Duration: {f'{round(asr_res.duration_s, 1)}s' if asr_res.duration_s else 'unknown'}\n"
             f"- Cost: ¥{asr_res.cost_cny:.5f} (${asr_res.cost_usd:.6f})\n\n"
             f"## Transcript\n\n{body}\n"
         )
@@ -1572,6 +1609,7 @@ class GatherRouter:
             params={"provider": provider, **({"diarize": True} if diarize else {})},
             task_id=task_id,
             asr=summary,
+            degraded=bool(asr_res.gaps),
             warnings=warnings or None,
         )
         return build_envelope(
@@ -1586,6 +1624,7 @@ class GatherRouter:
             content=content,
             audio_path=None if cleaned else str(src),
             asr=summary,
+            degraded=bool(asr_res.gaps),
             warnings=warnings or None,
         )
 

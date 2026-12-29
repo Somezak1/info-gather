@@ -16,10 +16,17 @@ from tools.gather.adapters import (
     opencli_adapter,
     scrapling_cli,
 )
-from tools.gather.adapters.base import ErrorCode
+from tools.gather.adapters.base import AdapterResult, ErrorCode
 
 
 class TestScraplingCliAdapter(unittest.TestCase):
+    def setUp(self) -> None:
+        offline = mock.patch.object(scrapling_cli.http_basic, "fetch", side_effect=lambda url, cfg: AdapterResult(
+            False, "http_basic", "", ErrorCode.EXEC_ERROR, "offline test"
+        ))
+        offline.start()
+        self.addCleanup(offline.stop)
+
     def test_resolve_binary_prefers_executable_path_over_which_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_path = Path(tmpdir)
@@ -364,8 +371,8 @@ class TestFirecrawlCliAdapter(unittest.TestCase):
         def fake_runner(cmd, **kwargs):
             captured.append((list(cmd), kwargs))
             if "scrape" in cmd:
-                return subprocess.CompletedProcess(cmd, 0, stdout="# Page\n\nFirecrawl content. One more sentence of page text.", stderr="")
-            return subprocess.CompletedProcess(cmd, 0, stdout="1. Result One\n   https://example.com/1", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"markdown": "# Page\n\nFirecrawl content. One more sentence of page text."}), stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"data": {"web": [{"title": "Result One", "url": "https://example.com/1"}]}}), stderr="")
 
         cfg = {"binary": "npx", "package": "firecrawl-cli@1.2.3", "timeout_sec": 30}
         res_fetch = firecrawl_cli.fetch(

@@ -137,7 +137,7 @@ ln -sfn ~/info-gather/skills/info-gather ~/.codex/skills/info-gather
 gather doctor
 ```
 
-`gather doctor` 会一次性核查必需二进制（`python3`、`yt-dlp`、`ffmpeg`、`scrapling`、`opencli`、`npx`、`douyin-dl`、`bsk`）、Cookie 权限与到期时间（不读取值）、API 环境变量就绪状态以及浏览器桥接连通性；缺什么会直接给出安装指引。完整安装步骤与专属 Chrome Profile 绑定方法见 [docs/SETUP-AND-USAGE.md](docs/SETUP-AND-USAGE.md)。
+`gather doctor` 会一次性核查必需二进制（`python3`、`yt-dlp`、`ffmpeg`、`scrapling`、`opencli`、`npx`、`douyin-dl`、`bsk`）、Cookie 权限与到期时间（不读取值）、API 环境变量就绪状态、浏览器桥接连通性以及各平台是否真的登录着；缺什么会直接给出安装指引。完整安装步骤与专属 Chrome Profile 绑定方法见 [docs/SETUP-AND-USAGE.md](docs/SETUP-AND-USAGE.md)。
 
 ### 3. 可选环境变量（全部零硬编码，按需配置）
 

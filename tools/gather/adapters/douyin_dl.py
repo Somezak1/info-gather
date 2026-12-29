@@ -172,7 +172,7 @@ def _run_douyin_dl(
             payload = None
 
     payload_err = _payload_error_text(payload)
-    failed = proc.returncode != 0 or (isinstance(payload, dict) and payload.get("ok") is False)
+    failed = proc.returncode != 0 or (isinstance(payload, dict) and (payload.get("ok") is False or bool(payload.get("error"))))
     error_context = f"{stderr}\n{payload_err}".strip()
     if failed:
         error_context = f"{error_context}\n{stdout}".strip()
@@ -210,7 +210,18 @@ def _run_douyin_dl(
             meta={**meta, "returncode": proc.returncode},
         )
 
-    if not stdout or (payload is not None and _is_empty_payload(payload)):
+    if stdout and payload is None:
+        return AdapterResult(
+            ok=False,
+            adapter="douyin_dl",
+            content="",
+            error_code=ErrorCode.EXEC_ERROR,
+            error_message=f"douyin-dl did not return valid JSON (cut off, or a notice instead of data): {stdout[:200]}",
+            duration_ms=_elapsed_ms(started_at),
+            meta=meta,
+        )
+
+    if not stdout or _is_empty_payload(payload):
         return AdapterResult(
             ok=False,
             adapter="douyin_dl",
@@ -238,8 +249,22 @@ def _run_douyin_dl(
         data_node = payload.get("data", payload) if isinstance(payload, dict) else payload
         if isinstance(data_node, list):
             out_meta["count"] = len(data_node)
-        elif isinstance(data_node, dict) and isinstance(data_node.get("items"), list):
-            out_meta["count"] = len(data_node["items"])
+        elif isinstance(data_node, dict):
+            found = next((data_node[k] for k in ("items", "results", "list") if isinstance(data_node.get(k), list)), None)
+            if found is not None:
+                out_meta["count"] = len(found)
+    if out_meta.get("count") == 0:
+        return AdapterResult(
+            ok=False,
+            adapter="douyin_dl",
+            content="",
+            error_code=ErrorCode.EMPTY,
+            error_message="douyin-dl returned an empty result list",
+            duration_ms=_elapsed_ms(started_at),
+            meta=out_meta,
+        )
+    if isinstance(payload, dict) and isinstance(payload.get("warnings"), list) and payload["warnings"]:
+        out_meta["warnings"] = [str(note)[:200] for note in payload["warnings"]]
 
     return AdapterResult(
         ok=True,

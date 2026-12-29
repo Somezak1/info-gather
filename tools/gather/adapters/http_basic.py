@@ -10,7 +10,16 @@ from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import urlparse
 
-from tools.gather.adapters.base import INTERSTITIAL_MARKERS, AdapterResult, ErrorCode, login_redirect
+from tools.gather.adapters.base import (
+    INTERSTITIAL_MARKERS,
+    LARGER_CHARSET,
+    AdapterResult,
+    ErrorCode,
+    charset_in,
+    decode_text,
+    garbled_note,
+    login_redirect,
+)
 
 _SKIP_TAGS = frozenset({"script", "style", "nav", "noscript", "footer"})
 _BLOCK_TAGS = frozenset(
@@ -58,6 +67,7 @@ PLAIN_FILE_RE = re.compile(
 _GITHUB_BLOB_RE = re.compile(r"^https?://(?:www\.)?github\.com/([^/]+/[^/]+)/blob/")
 _DEFAULT_USER_AGENT = "Mozilla/5.0 (compatible; gather/1.0)"
 _MIN_HTML_CHARS = 400
+_CODE_SPACE = "\ue000"  # stands for a space inside code until the whitespace clean-up is done
 
 
 class _ReadableHTMLParser(HTMLParser):
@@ -67,6 +77,7 @@ class _ReadableHTMLParser(HTMLParser):
         super().__init__(convert_charrefs=True)
         self._skip_stack: list[str] = []
         self._in_title = False
+        self._code_tags: list[str] = []
         self._title_parts: list[str] = []
         self._body_parts: list[str] = []
 
@@ -77,10 +88,17 @@ class _ReadableHTMLParser(HTMLParser):
             return
         if self._skip_stack:
             return
+        self._leave_code_cell(lower)
+        if lower == "pre" or (lower == "td" and "blob-code" in str(dict(attrs).get("class"))):
+            self._code_tags.append(lower)
         if lower == "title":
             self._in_title = True
         elif lower in _BLOCK_TAGS:
             self._body_parts.append("\n")
+
+    def _leave_code_cell(self, tag: str) -> None:
+        if tag in ("td", "th", "tr", "table") and "td" in self._code_tags:  # HTML allows a cell without its closing tag
+            del self._code_tags[self._code_tags.index("td"):]
 
     def handle_endtag(self, tag: str) -> None:
         lower = tag.lower()
@@ -90,6 +108,9 @@ class _ReadableHTMLParser(HTMLParser):
             return
         if self._skip_stack:
             return
+        if self._code_tags and lower == self._code_tags[-1]:
+            self._code_tags.pop()
+        self._leave_code_cell(lower)
         if lower == "title":
             self._in_title = False
         elif lower in _BLOCK_TAGS:
@@ -100,6 +121,8 @@ class _ReadableHTMLParser(HTMLParser):
             return
         if self._in_title:
             self._title_parts.append(data)
+        elif self._code_tags:
+            self._body_parts.append(data.replace("\t", "    ").replace(" ", _CODE_SPACE))
         else:
             self._body_parts.append(data)
 
@@ -117,7 +140,7 @@ class _ReadableHTMLParser(HTMLParser):
             else:
                 clean_lines.append(ln)
                 prev_blank = False
-        return title, "\n".join(clean_lines).strip()
+        return title, "\n".join(clean_lines).strip().replace(_CODE_SPACE, " ")
 
 
 def html_to_text(html: str) -> tuple[str, str]:
@@ -133,13 +156,20 @@ def _has_antibot_marker(text: str) -> bool:
     return any(marker in lowered for marker in INTERSTITIAL_MARKERS)
 
 
-def _decode_bytes(data: bytes, content_type: str) -> str:
-    match = re.search(r"charset=([^\s;\"']+)", content_type, flags=re.IGNORECASE)
-    encoding = match.group(1) if match else "utf-8"
+def outside_its_charset(url: str, cfg: dict[str, Any]) -> bool:
+    """True when a page holds characters that the charset in its header lacks; strict parsers stop reading there."""
+    req = urllib.request.Request(url, headers={"User-Agent": str(cfg.get("user_agent", _DEFAULT_USER_AGENT))})
     try:
-        return data.decode(encoding, errors="replace")
-    except LookupError:
-        return data.decode("utf-8", errors="replace")
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            charset = charset_in(str(resp.headers.get("Content-Type", "")))
+            if charset not in LARGER_CHARSET:
+                return False  # the usual case; the body is not downloaded a second time
+            resp.read().decode(charset)
+    except UnicodeDecodeError:
+        return True
+    except Exception:
+        return False
+    return False
 
 
 def is_plain_file(content_type: str, url: str) -> bool:
@@ -209,7 +239,7 @@ def fetch(
         err_headers = getattr(exc, "headers", {}) or {}
         err_ct = str(err_headers.get("Content-Type", "text/html"))
         try:
-            err_body = _decode_bytes(exc.read(), err_ct)
+            err_body, _ = decode_text(exc.read(), err_ct)
         except Exception:
             err_body = ""
         finally:
@@ -269,18 +299,8 @@ def fetch(
             meta={"url": url},
         )
 
-    if login_redirect(url, final_url):
-        return AdapterResult(
-            ok=False,
-            adapter="http_basic",
-            content="",
-            error_code=ErrorCode.EMPTY,
-            error_message=f"Redirected to a login page: {final_url.split('?')[0]}",
-            duration_ms=_elapsed_ms(started_at),
-            meta={"status": status, "url": final_url, "content_type": content_type},
-        )
-
-    raw_text = _decode_bytes(raw_bytes, content_type)
+    raw_text, lost = decode_text(raw_bytes, content_type)
+    garbled = {"warnings": garbled_note(lost, "page")} if garbled_note(lost, "page") else {}
     if is_plain_file(content_type, url):
         body = raw_text.strip()
         if raw_url != url and re.fullmatch(r"\S*(?:/\S+|\.[A-Za-z]\w*)", raw_text[:300]):  # GitHub serves a link as its bare target path
@@ -309,6 +329,8 @@ def fetch(
                 "content_type": content_type,
                 "title": title,
                 "plain": True,
+                **({"final_url": final_url} if raw_url == url else {}),  # GitHub's raw address is no redirect
+                **garbled,
             },
         )
 
@@ -331,6 +353,17 @@ def fetch(
             content="",
             error_code=ErrorCode.BLOCKED_ANTIBOT,
             error_message="Anti-bot interstitial detected",
+            duration_ms=_elapsed_ms(started_at),
+            meta={"status": status, "url": final_url, "content_type": content_type},
+        )
+
+    if login_redirect(url, final_url, body):
+        return AdapterResult(
+            ok=False,
+            adapter="http_basic",
+            content="",
+            error_code=ErrorCode.EMPTY,
+            error_message=f"Redirected to a login page: {final_url.split('?')[0]}",
             duration_ms=_elapsed_ms(started_at),
             meta={"status": status, "url": final_url, "content_type": content_type},
         )
@@ -360,5 +393,7 @@ def fetch(
             "url": final_url,
             "content_type": content_type,
             "title": heading,
+            "final_url": final_url,
+            **garbled,
         },
     )

@@ -133,6 +133,7 @@ def build_envelope(
     review_suggested: dict[str, Any] | None = None,
     degraded: bool = False,
     warnings: list[str] | None = None,
+    item_count: int | None = None,
 ) -> dict[str, Any]:
     """Build the compact context-safe stdout envelope with preview <= 400 chars."""
     envelope: dict[str, Any] = {
@@ -149,6 +150,8 @@ def build_envelope(
         "action_required": action_required,
         "error": error,
     }
+    if item_count is not None:
+        envelope["item_count"] = item_count
     if audio_path is not None and str(audio_path):
         envelope["audio_path"] = str(audio_path)
     if video_path is not None and str(video_path):

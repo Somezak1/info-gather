@@ -11,7 +11,7 @@ import time
 import uuid
 from typing import Any
 
-from tools.gather.adapters.base import AdapterResult, ErrorCode, run_with_graceful_timeout
+from tools.gather.adapters.base import INTERSTITIAL_MARKERS, AdapterResult, ErrorCode, login_redirect, run_with_graceful_timeout
 
 _AUTH_MARKERS = ("auth_required", "not logged in", "login required", "unauthorized")
 _HUMAN_CHALLENGE_MARKERS = ("captcha", "human verification", "slider")
@@ -25,20 +25,25 @@ _ANTIBOT_RE = re.compile(
 _RENDER_WAIT_SEC = 3.0
 # Real snapshots measured 1115+ characters; bot-check, login and loading pages 88-702.
 _MIN_PAGE_CHARS = 900
+_STUB_PAGE_CHARS = 6000  # longer pages are articles, even if one is about bot checks
+_SHOWN_TEXT_RE = re.compile(r'(\w+) "((?:[^"\\]|\\.)*)"')  # snapshots read: @e1 link "Home"
+_TITLE_ROLES = ("heading", "RootWebArea", "alert")  # body text and links may quote a bot-check phrase
 
 
 def _elapsed_ms(started_at: float) -> int:
     return int((time.monotonic() - started_at) * 1000)
 
 
-def _page_text(stdout: str | None) -> str:
-    """Return the page snapshot from `bsk --json` output (non-JSON output is used as is)."""
+def _read_snapshot(stdout: str | None) -> tuple[str, str, bool]:
+    """Return `(page_text, page_url, truncated)` from `bsk --json` output (non-JSON output is used as is)."""
     raw = (stdout or "").strip()
     try:
-        observation = json.loads(raw).get("observation") or {}
+        reply = json.loads(raw)
+        seen = reply.get("observation") or {}
     except (json.JSONDecodeError, AttributeError):
-        return raw
-    return str(observation.get("text") or "").strip()
+        return "" if raw.startswith("{") else raw, "", False  # a cut-off reply is not a page
+    cut = bool(reply.get("truncated") or seen.get("truncated"))
+    return str(seen.get("text") or "").strip(), str(reply.get("url") or seen.get("url") or ""), cut
 
 
 def handoff(
@@ -217,7 +222,7 @@ def fetch_active(
             )
 
         meta: dict[str, Any] = {"url": url, "scope": scope}
-        content = _page_text(proc.stdout)
+        content, page_url, truncated = _read_snapshot(proc.stdout)
         time.sleep(_RENDER_WAIT_SEC)
         try:
             settled = runner(
@@ -228,13 +233,34 @@ def fetch_active(
                 timeout=30,
                 check=False,
             )
-            rendered = _page_text(settled.stdout) if settled.returncode == 0 else ""
+            rendered = _read_snapshot(settled.stdout) if settled.returncode == 0 else ("", "", False)
         except (OSError, subprocess.TimeoutExpired):
-            rendered = ""
-        if rendered:
-            content = rendered
+            rendered = ("", "", False)
+        moved = bool(rendered[1]) and rendered[1] != page_url  # then the first snapshot shows the page before this one
+        shown = _SHOWN_TEXT_RE.findall(rendered[0] if rendered[0] or moved else content)
+        page_url = rendered[1] or page_url
+        if rendered[0]:
+            content, truncated = rendered[0], rendered[2]
         elif content:
             meta["warnings"] = ["bsk could not re-read the rendered page; content may be an early, incomplete snapshot"]
+
+        if page_url:
+            meta["final_url"] = page_url
+        if truncated:
+            meta.setdefault("warnings", []).append("The browser tool cut the page off; the end is missing")
+        if login_redirect(url, page_url, " ".join(text for _, text in shown)):
+            should_close = False
+            return AdapterResult(
+                ok=False,
+                adapter="bsk",
+                content="",
+                error_code=ErrorCode.AUTH_REQUIRED,
+                error_message=f"The browser was sent to a login page: {page_url.split('?')[0]}",
+                duration_ms=_elapsed_ms(started_at),
+                meta={"url": url, "scope": scope},
+            )
+        if re.search(r'progressbar "Loading', content):
+            meta.setdefault("warnings", []).append("Part of the page was still loading when it was read; fetch it again if text is missing")
 
         if len(content) < _MIN_PAGE_CHARS:
             return AdapterResult(
@@ -242,7 +268,21 @@ def fetch_active(
                 adapter="bsk",
                 content="",
                 error_code=ErrorCode.EMPTY,
-                error_message=f"bsk got only {len(content)} characters (bot-check, login or loading page)",
+                error_message=(
+                    f"bsk got only {len(content)} characters (bot-check, login or loading page)"
+                    if content or not stdout else f"bsk sent no page text: {stdout[:200]}"
+                ),
+                duration_ms=_elapsed_ms(started_at),
+                meta={"url": url, "scope": scope},
+            )
+        titles = " ".join(text for role, text in shown if role in _TITLE_ROLES).lower()
+        if len(content) < _STUB_PAGE_CHARS and any(marker in titles for marker in INTERSTITIAL_MARKERS):
+            return AdapterResult(
+                ok=False,
+                adapter="bsk",
+                content="",
+                error_code=ErrorCode.BLOCKED_ANTIBOT,
+                error_message="The browser shows a bot-check or crash page",
                 duration_ms=_elapsed_ms(started_at),
                 meta={"url": url, "scope": scope},
             )

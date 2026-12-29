@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse, urlunparse
 
-from tools.gather.adapters.base import AdapterResult, ErrorCode, run_with_graceful_timeout
+from tools.gather.adapters.base import AdapterResult, ErrorCode, decode_text, garbled_note, run_with_graceful_timeout
 
 _DEFAULT_SUB_LANGS = "zh-Hans,zh-CN,zh,ai-zh,en,en-orig"
 _AUTH_ERROR_MARKERS = (
@@ -33,7 +33,7 @@ _BENIGN_COOKIE_HINT_RE = re.compile(
 _SUB_EXTENSIONS = (".vtt", ".srt")
 _VIDEO_EXTENSIONS = (".mp4", ".mkv", ".webm", ".mov")
 _CLIP_TS_RE = re.compile(r"^(?:(\d{1,2}):)?(\d{1,2}):(\d{2}(?:\.\d+)?)$|^(\d+(?:\.\d+)?)$")
-_DURATION_MD_RE = re.compile(r"(?m)^\s*-\s*(?:\*\*)?Duration(?:\*\*)?:\s*([0-9:]+)\s*$")
+_DURATION_MD_RE = re.compile(r"(?mi)^\s*-\s*(?:\*\*)?Duration(?:\*\*)?:\s*([0-9:]+)\s*$")
 _DURATION_S_MD_RE = re.compile(r"(?m)^\s*-\s*(?:\*\*)?duration_s(?:\*\*)?:\s*([0-9]+(?:\.[0-9]+)?)\s*$")
 # Playlists and channel pages hold many videos; `/@name/live` is a single one.
 _LIST_URL_RE = re.compile(
@@ -137,6 +137,9 @@ def _clip_video_ffmpeg(
             proc = runner(cmd, capture_output=True, text=True, timeout=timeout_sec, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return f"ffmpeg clip failed: {exc}"
+    nothing = "nothing was encoded" in (proc.stderr or "")  # e.g. a start time after the end of the video
+    if nothing:
+        return "ffmpeg clip failed: the requested range contains no video"
     if proc.returncode != 0 or not dest.is_file() or dest.stat().st_size == 0:
         msg = (proc.stderr or proc.stdout or f"ffmpeg exited {proc.returncode}").strip()
         return f"ffmpeg clip failed: {msg[:300]}"
@@ -230,6 +233,12 @@ def _has_auth_error(stderr: str, stdout: str = "") -> bool:
     return any(marker in lowered for marker in _AUTH_ERROR_MARKERS)
 
 
+def _errors_first(output: str) -> str:
+    """Put yt-dlp's ERROR lines before its warnings, so that a shortened message shows the cause."""
+    lines = re.sub(r"(?m)^ERROR:\s*\n(?=\S)", "ERROR: ", output).splitlines()  # the cause may stand on the next line
+    return "\n".join(sorted(lines, key=lambda ln: not ln.startswith("ERROR"))).strip()
+
+
 def _subtitle_to_text(raw: str, *, is_vtt: bool) -> str:
     """Clean WebVTT or SubRip (SRT) subtitle text into deduplicated plain lines."""
     normalized = raw.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
@@ -249,7 +258,9 @@ def _subtitle_to_text(raw: str, *, is_vtt: bool) -> str:
             if not stripped:
                 in_header = False
             continue
-        if is_vtt and stripped.startswith(("NOTE", "STYLE", "REGION")):
+        # Comment blocks stand after an empty line; inside a cue the same words are speech.
+        after_gap = idx == 0 or not lines[idx - 1].strip()
+        if is_vtt and after_gap and re.match(r"(?:NOTE|STYLE|REGION)(?![\w-])", stripped):
             in_ignored_block = True
             continue
         if in_ignored_block:
@@ -291,7 +302,7 @@ def _cookie_args(cfg: dict[str, Any], channel: str) -> list[str]:
     if not raw_path:
         return []
     cookie_path = Path(str(raw_path)).expanduser()
-    if cookie_path.is_file():
+    if cookie_path.is_file() and cookie_path.stat().st_size:
         return ["--cookies", str(cookie_path)]
     return []
 
@@ -395,6 +406,12 @@ def _subtitle_note(info: dict[str, Any], used_lang: str, manual_langs: set[str] 
     """Say where the transcript came from, or which subtitles exist when none was downloaded."""
     if not used_lang:
         offered = [str(k) for k, v in (info.get("subtitles") or {}).items() if v and k not in ("live_chat", "danmaku")]
+        spoken = str(info.get("language") or "")
+        captions = [str(k) for k in info.get("automatic_captions") or {}]
+        auto = [k for k in captions if k.endswith("-orig")] or [k for k in captions if k == spoken]
+        offered += [f"{k.removesuffix('-orig')} (auto-generated)" for k in auto]
+        if captions and not auto:
+            offered.append(f"auto-generated captions in {len(captions)} languages")
         return f"not downloaded; the video offers {', '.join(offered[:12])}" if offered else ""
     if used_lang in (manual_langs or set()) and not used_lang.startswith("ai-"):
         return used_lang
@@ -427,7 +444,8 @@ def _render_video_markdown(
         lines.append(f"- Audio: {audio_path}")
     description = (info.get("description") or "").strip()
     if description:
-        lines.extend(["", "## Description", "", description])
+        # The platform text must not add headings of its own, e.g. a "## Transcript" that is only a link.
+        lines.extend(["", "## Description", "", re.sub(r"(?m)^(#+\s)", r"\\\1", description)])
 
     lines.extend(["", "## Transcript", ""])
     lines.append(transcript if transcript else "_No subtitles available._")
@@ -435,11 +453,15 @@ def _render_video_markdown(
     if include_comments:
         comments = info.get("comments") or []
         if comments:
-            lines.extend(["", "## Top Comments", ""])
+            shown = min(len(comments), _MAX_COMMENTS)
+            total = max(int(info.get("comment_count") or 0), len(comments))
+            lines.extend(["", f"## Top Comments ({shown} of {total})" if total > shown else "## Top Comments", ""])
             for idx, comment in enumerate(comments[:_MAX_COMMENTS], start=1):
                 author = comment.get("author") or "unknown"
                 text = " ".join(str(comment.get("text") or "").split())
                 lines.append(f"{idx}. **{author}**: {text}")
+        elif info.get("comment_count") == 0:
+            lines.extend(["", "## Top Comments (0)"])
 
     return "\n".join(lines).strip()
 
@@ -456,9 +478,19 @@ def fetch(
     **opts: Any,
 ) -> AdapterResult:
     """Extract video metadata, cleaned VTT/SRT subtitles, and optional comments/audio/video."""
-    if _LIST_URL_RE.match(url):
-        return search(url, _MAX_LISTED, cfg, runner=runner, which=which)
     started_at = time.monotonic()
+    if _LIST_URL_RE.match(url):
+        if not (opts.get("audio_only") or opts.get("video_only")):
+            return search(url, _MAX_LISTED, cfg, runner=runner, which=which)
+        return AdapterResult(
+            ok=False,
+            adapter="ytdlp",
+            content="",
+            error_code=ErrorCode.EXEC_ERROR,
+            error_message="This address is a list of videos; pass the address of one video",
+            duration_ms=_elapsed_ms(started_at),
+            meta={"url": url, "channel": channel},
+        )
     binary = str(cfg.get("binary", "yt-dlp"))
     resolved = which(binary)
     if not resolved:
@@ -564,7 +596,7 @@ def fetch(
 
         stderr_text = proc.stderr or ""
         stdout_text = proc.stdout or ""
-        combined_output = f"{stderr_text}\n{stdout_text}".strip()
+        combined_output = _errors_first(f"{stderr_text}\n{stdout_text}")
         if proc.returncode != 0 and _has_auth_error(stderr_text, stdout_text):
             return AdapterResult(
                 ok=False,
@@ -608,8 +640,9 @@ def fetch(
         )
         transcript = ""
         used_lang = ""
+        lost = 0
         for sub_file in _order_sub_files(sub_files, sub_langs, original_lang=orig_lang, manual_langs=manual_langs):
-            raw_sub = sub_file.read_text(encoding="utf-8", errors="replace")
+            raw_sub, lost = decode_text(sub_file.read_bytes())
             parsed_text = (
                 srt_to_text(raw_sub)
                 if sub_file.suffix.lower() == ".srt"
@@ -625,7 +658,17 @@ def fetch(
             meta["duration_s"] = float(info["duration"])
         if not transcript and "only available when logged in" in combined_output:
             meta["warnings"] = [f"Subtitles need a valid {channel} login cookie; log in again and re-export the cookie file"]
+        if transcript and garbled_note(lost, "subtitle file"):
+            meta.setdefault("warnings", []).extend(garbled_note(lost, "subtitle file"))
+        if proc.returncode != 0:
+            cause = (combined_output or f"exit code {proc.returncode}").splitlines()[0][:200]
+            meta.setdefault("warnings", []).append(f"yt-dlp stopped early, so parts are missing: {cause}")
+        if not info and not audio_only and not video_only and not direct_media:
+            meta.setdefault("warnings", []).append("The video's title, date and length could not be read")
         notes: list[str] = []
+        cookie_file = str(cfg.get(f"{channel.lower()}_cookies") or "")
+        if cookie_file and not direct_media and not _cookie_args(cfg, channel):
+            notes.append(f"Login: none, there is no cookie file at {cookie_file}; login-only subtitles or videos may be missing")
         subtitle_note = _subtitle_note(info, used_lang, manual_langs)
         if subtitle_note:
             notes.append(f"Subtitles: {subtitle_note}")
@@ -803,6 +846,7 @@ def search(
             duration_ms=_elapsed_ms(started_at),
         )
 
+    broken = 0
     items: list[dict[str, Any]] = []
     for line in (proc.stdout or "").splitlines():
         raw = line.strip()
@@ -811,6 +855,7 @@ def search(
         try:
             obj = json.loads(raw)
         except json.JSONDecodeError:
+            broken += 1
             continue
         if isinstance(obj, dict):
             items.append(obj)
@@ -820,8 +865,11 @@ def search(
             ok=False,
             adapter="ytdlp",
             content="",
-            error_code=ErrorCode.EMPTY,
-            error_message=f"No videos found for query: {query}",
+            error_code=ErrorCode.EXEC_ERROR if broken else ErrorCode.EMPTY,
+            error_message=(
+                f"yt-dlp did not return valid JSON (cut off, or a notice instead of data): {stdout_text[:200]}"
+                if broken else f"No videos found for query: {query}"
+            ),
             duration_ms=_elapsed_ms(started_at),
             meta={"query": query, "count": 0},
         )
@@ -857,5 +905,9 @@ def search(
         content="\n".join(lines).strip(),
         error_code=ErrorCode.OK,
         duration_ms=_elapsed_ms(started_at),
-        meta={"query": query, "count": len(items[:count])},
+        meta={
+            "query": query,
+            "count": len(items[:count]),
+            **({"warnings": [f"{broken} results could not be read and are missing"]} if broken else {}),
+        },
     )

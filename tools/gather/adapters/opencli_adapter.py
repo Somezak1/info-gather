@@ -103,6 +103,8 @@ _SESSION_BUSY_RE = re.compile(
 )
 _DEFAULT_SLOT_BACKOFF_SEC = 45
 _TERMINATE_GRACE_SEC = DEFAULT_TERMINATE_GRACE_SEC
+# How many items these verbs return unless told otherwise.
+_DEFAULT_ITEMS = {"comments": 20, "thread": 50}
 _DOUYIN_AWEME_ID_RE = re.compile(r"(?m)^\s*-\s*aweme_id:\s*(\d{16,20})\s*$")
 _STATUS_MSG_KEYS = frozenset({"msg", "message", "status_msg", "err_msg", "reason"})
 _CONTENT_RECORD_KEYS = frozenset(
@@ -199,6 +201,8 @@ def _extract_payload_error_code(payload: Any) -> str:
         return str(err["code"]).strip().upper()
     if payload.get("error_code") is not None:
         return str(payload["error_code"]).strip().upper()
+    if "data" not in payload and isinstance(payload.get("code"), str) and "message" in payload:
+        return payload["code"].strip().upper()
     return ""
 
 
@@ -240,9 +244,8 @@ def detect_risk_control(
             for key in ("error_code", "code"):
                 if key in node and node[key] is not None:
                     upper_val = str(node[key]).upper()
-                    for token in _RISK_CODE_TOKENS:
-                        if token in upper_val:
-                            return f"{key}={node[key]}"
+                    if upper_val == "429" or any(token in upper_val for token in _RISK_CODE_TOKENS):
+                        return f"{key}={node[key]}"
             is_content_record = any(k in _CONTENT_RECORD_KEYS for k in node)
             for key, val in node.items():
                 if isinstance(val, str):
@@ -534,7 +537,10 @@ def run_command(
         except json.JSONDecodeError:
             payload = None
 
-    failed = proc.returncode != 0 or (isinstance(payload, dict) and payload.get("ok") is False)
+    failed = proc.returncode != 0 or (
+        isinstance(payload, dict)
+        and (payload.get("ok") is False or bool(payload.get("error")) or _extract_payload_error_code(payload) not in ("", "0", "OK"))
+    )
     # Check soft risk-control signals even when exit code == 0 and ok == True.
     risk_reason = detect_risk_control(payload, combined_raw, failed=failed, stderr=stderr)
     if risk_reason is not None:
@@ -619,7 +625,18 @@ def run_command(
             meta={"channel": channel, "site": site, "verb": norm_verb, "returncode": proc.returncode},
         )
 
-    if not stdout or (payload is not None and _is_empty_payload(payload)):
+    if stdout and payload is None:
+        return AdapterResult(
+            ok=False,
+            adapter="opencli",
+            content="",
+            error_code=ErrorCode.EXEC_ERROR,
+            error_message=f"opencli did not return valid JSON (cut off, or a notice instead of data): {stdout[:200]}",
+            duration_ms=_elapsed_ms(started_at),
+            meta={"channel": channel, "site": site, "verb": norm_verb},
+        )
+
+    if not stdout or _is_empty_payload(payload):
         return AdapterResult(
             ok=False,
             adapter="opencli",
@@ -642,6 +659,11 @@ def run_command(
             meta={"channel": channel, "site": site, "verb": norm_verb},
         )
 
+    records = payload.get("data", payload) if isinstance(payload, dict) else payload
+    most = _DEFAULT_ITEMS.get(norm_verb)
+    if most and isinstance(records, list) and len(records) >= most:
+        markdown = f"> Only the first {len(records)} are included; the platform may have more.\n\n{markdown}"
+
     out_meta: dict[str, Any] = {"channel": channel, "site": site, "verb": norm_verb}
     if norm_verb == "search" and payload is not None:
         target_node = payload.get("data", payload) if isinstance(payload, dict) else payload
@@ -652,6 +674,18 @@ def run_command(
                 if isinstance(target_node.get(list_key), list):
                     out_meta["count"] = len(target_node[list_key])
                     break
+    if out_meta.get("count") == 0:
+        return AdapterResult(
+            ok=False,
+            adapter="opencli",
+            content="",
+            error_code=ErrorCode.EMPTY,
+            error_message="opencli returned an empty result list",
+            duration_ms=_elapsed_ms(started_at),
+            meta=out_meta,
+        )
+    if isinstance(payload, dict) and isinstance(payload.get("warnings"), list) and payload["warnings"]:
+        out_meta["warnings"] = [str(note)[:200] for note in payload["warnings"]]
 
     return AdapterResult(
         ok=True,
@@ -736,13 +770,16 @@ def fetch(
         m_aweme = _DOUYIN_AWEME_ID_RE.search(primary.content)
         if m_aweme:
             comments_args = [m_aweme.group(1)]
-    if callable(before_comments_fn):
-        before_comments_fn()
+    if callable(before_comments_fn) and before_comments_fn() is False:
+        primary.meta["comments_error"] = "the channel went into cooldown while waiting, so the comments were not requested"
+        return primary
     comments_res = run_command(channel, "comments", comments_args, cfg, runner=runner, which=which)
     if comments_res.error_code in (ErrorCode.RISK_CONTROL, ErrorCode.AUTH_REQUIRED):
         return comments_res
 
     merged_meta = {**primary.meta, "url": url, "include_comments": True}
+    if comments_res.meta.get("warnings"):
+        merged_meta["warnings"] = [*primary.meta.get("warnings", []), *comments_res.meta["warnings"]]
     if comments_res.ok and comments_res.content.strip():
         combined = f"{primary.content}\n\n## Comments\n\n{comments_res.content}"
         return AdapterResult(

@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlencode, urlparse
 
-from tools.gather.adapters.base import AdapterResult, ErrorCode
+from tools.gather.adapters.base import AdapterResult, ErrorCode, clamp_limit
 from tools.gather.rights import (
     classify_license_terms,
     is_open_license,
@@ -117,6 +117,17 @@ def _get_json(
         )
 
 
+def _no_result_list(adapter: str, data: Any, started_at: float) -> AdapterResult:
+    return AdapterResult(
+        ok=False,
+        adapter=adapter,
+        content="",
+        error_code=ErrorCode.EXEC_ERROR,
+        error_message=f"{adapter} sent no result list: {str(data)[:200]}",
+        duration_ms=_elapsed_ms(started_at),
+    )
+
+
 def _render_media_markdown(provider: str, query: str, media_type: str, items: list[dict[str, Any]], filtered_out: int = 0) -> str:
     lines = [
         f"# Open-License Media Search ({provider}): {query}",
@@ -142,6 +153,8 @@ def _render_media_markdown(provider: str, query: str, media_type: str, items: li
             lines.append(f"   - source_page: {it['source_page']}")
         if it.get("download_url"):
             lines.append(f"   - download_url: {it['download_url']}")
+        else:
+            lines.append("   - download_url: no direct file link was found; pick a file on the source page")
         if it.get("description"):
             lines.append(f"   - description: {it['description'][:220]}")
     return "\n".join(lines).strip()
@@ -160,7 +173,7 @@ def search_wikimedia(
     """Search Wikimedia Commons for openly licensed photos and videos."""
     del opts
     started_at = time.monotonic()
-    count = max(1, min(30, int(limit)))
+    count, cap_note = clamp_limit(limit, 30)
     mtype = media_type if media_type in VALID_MEDIA_TYPES else "all"
     search_q = query.strip()
     if mtype == "image":
@@ -265,7 +278,7 @@ def search_wikimedia(
         content=_render_media_markdown("wikimedia", query, mtype, items, filtered_out=filtered),
         error_code=ErrorCode.OK,
         duration_ms=_elapsed_ms(started_at),
-        meta={"query": query, "count": len(items), "filtered_out": filtered, "open_media_catalog": True},
+        meta={"query": query, "count": len(items), "filtered_out": filtered, "open_media_catalog": True, **cap_note},
     )
 
 
@@ -317,7 +330,7 @@ def search_nasa(
     """Search the official NASA Image and Video Library (public domain guidelines)."""
     del opts
     started_at = time.monotonic()
-    count = max(1, min(30, int(limit)))
+    count, cap_note = clamp_limit(limit, 30)
     mtype = media_type if media_type in VALID_MEDIA_TYPES else "all"
     nasa_mtype = "image,video" if mtype == "all" else mtype
     url = f"{_NASA_API}?{urlencode({'q': query.strip(), 'media_type': nasa_mtype, 'page_size': count})}"
@@ -327,7 +340,9 @@ def search_nasa(
     if err is not None:
         return err
 
-    raw_items = ((data or {}).get("collection") or {}).get("items") or []
+    if not isinstance((data or {}).get("collection"), dict):
+        return _no_result_list("nasa", data, started_at)
+    raw_items = data["collection"].get("items") or []
     items: list[dict[str, Any]] = []
     for raw in raw_items[:count]:
         meta_list = raw.get("data") or []
@@ -346,7 +361,9 @@ def search_nasa(
         if kind == "video":
             dl_url = _resolve_nasa_video_url(str(raw.get("href") or ""), headers, timeout_sec, requester=requester) or preview
         else:
-            dl_url = preview or _normalize_nasa_url(str(raw.get("href") or ""))
+            dl_url = preview
+        if dl_url.lower().endswith(".json"):  # NASA's file list, not a media file
+            dl_url = ""
         items.append(
             {
                 "title": str(meta.get("title") or nasa_id or "(untitled)").strip(),
@@ -376,7 +393,7 @@ def search_nasa(
         content=_render_media_markdown("nasa", query, mtype, items),
         error_code=ErrorCode.OK,
         duration_ms=_elapsed_ms(started_at),
-        meta={"query": query, "count": len(items), "open_media_catalog": True},
+        meta={"query": query, "count": len(items), "open_media_catalog": True, **cap_note},
     )
 
 
@@ -393,7 +410,7 @@ def search_internet_archive(
     """Search Internet Archive strictly filtered to public-domain or CC-licensed items."""
     del opts
     started_at = time.monotonic()
-    count = max(1, min(30, int(limit)))
+    count, cap_note = clamp_limit(limit, 30)
     mtype = media_type if media_type in VALID_MEDIA_TYPES else "all"
     mt_clause = (
         "mediatype:image"
@@ -423,7 +440,9 @@ def search_internet_archive(
     if err is not None:
         return err
 
-    docs = ((data or {}).get("response") or {}).get("docs") or []
+    if not isinstance((data or {}).get("response"), dict):
+        return _no_result_list("internet_archive", data, started_at)
+    docs = data["response"].get("docs") or []
     items: list[dict[str, Any]] = []
     filtered = 0
     for doc in docs:
@@ -479,7 +498,7 @@ def search_internet_archive(
         content=_render_media_markdown("internet_archive", query, mtype, items, filtered_out=filtered),
         error_code=ErrorCode.OK,
         duration_ms=_elapsed_ms(started_at),
-        meta={"query": query, "count": len(items), "filtered_out": filtered, "open_media_catalog": True},
+        meta={"query": query, "count": len(items), "filtered_out": filtered, "open_media_catalog": True, **cap_note},
     )
 
 
@@ -488,7 +507,7 @@ def search_pexels(
     limit: int,
     cfg: dict[str, Any],
     *,
-    media_type: str = "image",
+    media_type: str = "all",
     requester: Any = None,
     **opts: Any,
 ) -> AdapterResult:
@@ -505,7 +524,7 @@ def search_pexels(
             error_message="Missing PEXELS_API_KEY (optional; free key at pexels.com/api)",
             duration_ms=_elapsed_ms(started_at),
         )
-    count = max(1, min(30, int(limit)))
+    count, cap_note = clamp_limit(limit, 30)
     mtype = "video" if media_type == "video" else "image"
     endpoint = _PEXELS_VIDEO_API if mtype == "video" else _PEXELS_PHOTO_API
     url = f"{endpoint}?{urlencode({'query': query.strip(), 'per_page': count})}"
@@ -556,6 +575,8 @@ def search_pexels(
                     "description": "",
                 }
             )
+    if media_type == "all":
+        cap_note = {"warnings": [*cap_note.get("warnings", []), "Pexels was searched for photos only; use --media-type video for footage"]}
     if not items:
         return AdapterResult(
             ok=False,
@@ -571,7 +592,7 @@ def search_pexels(
         content=_render_media_markdown("pexels", query, mtype, items),
         error_code=ErrorCode.OK,
         duration_ms=_elapsed_ms(started_at),
-        meta={"query": query, "count": len(items), "open_media_catalog": True},
+        meta={"query": query, "count": len(items), "open_media_catalog": True, **cap_note},
     )
 
 
@@ -633,8 +654,16 @@ def download_asset(
         with open_fn(req, timeout=timeout_sec) as resp:
             headers = getattr(resp, "headers", {}) or {}
             content_type = str(headers.get("Content-Type", "application/octet-stream")).split(";", 1)[0].strip().lower()
-            if content_type == "text/html":
-                return None, ErrorCode.EXEC_ERROR.value, "URL is a web page, not a media file; pass the direct file URL"
+            is_text = content_type.startswith("text/") or (
+                content_type.endswith(("json", "xml")) and content_type != "image/svg+xml"
+            )
+            # Code hosts send SVG files as plain text or XML; then the content decides.
+            maybe_svg = is_text and raw_ext == ".svg" and content_type != "text/html"
+            if is_text and not maybe_svg:
+                return None, ErrorCode.EXEC_ERROR.value, f"URL sent {content_type}, not a media file; pass the direct file URL"
+            final_url = str(resp.geturl()) if hasattr(resp, "geturl") else url
+            if not reference_only and is_private_creator_url(final_url):
+                return None, "COPYRIGHT_BLOCKED", f"The link leads to private social-creator media ({urlparse(final_url).hostname}); pass --reference-only"
             cl_raw = headers.get("Content-Length")
             if cl_raw and str(cl_raw).isdigit() and int(cl_raw) > max_bytes:
                 size_mb = round(int(cl_raw) / (1024 * 1024), 2)
@@ -656,11 +685,17 @@ def download_asset(
                         chunk = resp.read(_CHUNK_BYTES)
                         if not chunk:
                             break
+                        if maybe_svg and total == 0 and not re.search(rb"<(?:\w+:)?svg\b", chunk):
+                            raise ValueError(f"URL sent {content_type} without an SVG image in it")
                         total += len(chunk)
                         if total > max_bytes:
                             raise ValueError(f"Asset exceeded --max-mb limit ({max_mb} MB) during download")
                         hasher.update(chunk)
                         fh.write(chunk)
+                if total == 0:
+                    raise ValueError("The server sent an empty file")
+                if cl_raw and str(cl_raw).isdigit() and total < int(cl_raw):
+                    raise ValueError(f"Download was cut off: got {total} of {cl_raw} bytes")
                 os.replace(tmp, dest)
             except BaseException:
                 tmp.unlink(missing_ok=True)

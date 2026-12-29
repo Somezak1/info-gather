@@ -12,7 +12,7 @@ import xml.etree.ElementTree as ET
 from typing import Any
 from urllib.parse import quote, urlencode, urlparse
 
-from tools.gather.adapters.base import AdapterResult, ErrorCode
+from tools.gather.adapters.base import AdapterResult, ErrorCode, clamp_limit
 
 _ARXIV_API_BASE = "https://export.arxiv.org/api/query"
 _OPENALEX_API_BASE = "https://api.openalex.org/works"
@@ -305,7 +305,7 @@ def search_arxiv(
             error_message="Empty arXiv search query",
             duration_ms=_elapsed_ms(started_at),
         )
-    count = max(1, min(50, int(limit)))
+    count, cap_note = clamp_limit(limit, 50)
     timeout_sec = max(1, int(cfg.get("timeout_sec") or 20))
     sort_by = str(cfg.get("sort_by") or "relevance")
     headers = {"User-Agent": str(cfg.get("user_agent") or _DEFAULT_UA)}
@@ -357,10 +357,10 @@ def search_arxiv(
         if p["summary"]:
             snippet = p["summary"][:320].rstrip() + ("..." if len(p["summary"]) > 320 else "")
             lines.append(f"   - Abstract: {snippet}")
-    out_meta: dict[str, Any] = {"query": q, "count": len(papers[:count])}
+    out_meta: dict[str, Any] = {"query": q, "count": len(papers[:count]), **cap_note}
     if relaxed:
         out_meta["relaxed_query"] = True
-        out_meta["warnings"] = [loose_note]
+        out_meta["warnings"] = [loose_note, *out_meta.get("warnings", [])]
     return AdapterResult(
         ok=True,
         adapter="arxiv",
@@ -553,7 +553,7 @@ def search_openalex(
             error_message="Empty OpenAlex search query",
             duration_ms=_elapsed_ms(started_at),
         )
-    count = max(1, min(50, int(limit)))
+    count, cap_note = clamp_limit(limit, 50)
     timeout_sec = max(1, int(cfg.get("timeout_sec") or 20))
     params = _openalex_params(cfg, {"search": q, "per-page": count})
     api_url = f"{_OPENALEX_API_BASE}?{urlencode(params)}"
@@ -573,6 +573,15 @@ def search_openalex(
             duration_ms=_elapsed_ms(started_at),
         )
     results = payload.get("results") if isinstance(payload, dict) else None
+    if results is None:
+        return AdapterResult(
+            ok=False,
+            adapter="openalex",
+            content="",
+            error_code=ErrorCode.EXEC_ERROR,
+            error_message=f"OpenAlex sent no result list: {str(payload)[:200]}",
+            duration_ms=_elapsed_ms(started_at),
+        )
     if not isinstance(results, list) or not results:
         return AdapterResult(
             ok=False,
@@ -603,5 +612,5 @@ def search_openalex(
         content="\n".join(lines).strip(),
         error_code=ErrorCode.OK,
         duration_ms=_elapsed_ms(started_at),
-        meta={"query": q, "count": min(count, len(results))},
+        meta={"query": q, "count": min(count, len(results)), **cap_note},
     )

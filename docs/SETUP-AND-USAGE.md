@@ -95,10 +95,10 @@ gather doctor
 
 | 目的 | 命令 | 说明 |
 |---|---|---|
-| 检查环境 | `gather doctor [--fast]` | 检查依赖工具、Cookie 过期与权限、GitHub/Firecrawl/ASR 密钥及浏览器扩展连通性 |
+| 检查环境 | `gather doctor [--fast]` | 检查依赖工具、Cookie 过期与权限、GitHub/Firecrawl/ASR 密钥、浏览器扩展连通性，并逐个核实各平台是否真的登录着（约半分钟；`--fast` 跳过后两项并写明没查） |
 | 查看渠道预设 | `gather presets` | 查看默认必查（`x`, `github`, `douyin`）与预设组合 |
 | 抓取单个链接 | `gather fetch "<url>"` | 自动识别域名并按 `routing.toml` 逐级降级抓取（发生低保真降级时标 `degraded: true`） |
-| 带评论 / 下载音频 | `gather fetch "<url>" --include comments --audio` | 支持平台（含 B站 / YouTube / 小红书 / 抖音）抓正文+评论；评论接口报错会写入 `warnings`，YouTube / B站 没取到评论时不单独提示（正文里没有评论区即为没取到） |
+| 带评论 / 下载音频 | `gather fetch "<url>" --include comments --audio` | 支持平台（含 B站 / YouTube / 小红书 / 抖音）抓正文+评论；要了评论却没取到（接口报错、平台不支持或评论区关闭）都会写入 `warnings`；只取到前 20 条时正文会写明 |
 | 视频字幕优先 + ASR 转写 | `gather fetch "<url>" --asr [qwen\|scribe\|gemini]` | 默认 `qwen`；**先探 `.vtt`/`.srt` 字幕、无字幕再下音频**；支持 `--force-asr`、`--diarize`、`--cleanup-audio` |
 | 低清视频 / 片段裁切（多模态直看） | `gather fetch "<url>" --video [--clip 00:30-01:45]` | 受 `[adapters.video]` 时长/分辨率/体积阈值保护（默认 ≤5m 短 / 5–15m 先文后画 / ≤480p / ≤50MB）；返回 `media_mode` 回执 |
 | 学术论文检索 / 读取 | `gather search arxiv\|openalex\|academic "<q>"` | 免费免登录；`gather fetch` 支持 `arxiv.org/{abs,pdf,html}/...`、`openalex.org/W...`、`doi.org/...`，返回元数据和摘要；arXiv 全文用 `gather fetch https://arxiv.org/html/<id> --via scrapling_http` |

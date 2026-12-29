@@ -11,7 +11,7 @@ import urllib.request
 from typing import Any
 from urllib.parse import urlencode, urlparse
 
-from tools.gather.adapters.base import AdapterResult, ErrorCode
+from tools.gather.adapters.base import AdapterResult, ErrorCode, clamp_limit, decode_text, garbled_note
 
 _API_BASE = "https://api.github.com"
 _DEFAULT_USER_AGENT = "gather-github-api/1.0"
@@ -245,10 +245,17 @@ def _fetch_repo(
     )
     if readme_err is not None and readme_err.error_code == ErrorCode.BLOCKED_ANTIBOT:
         return readme_err
+    meta: dict[str, Any] = {"kind": "repo"}
+    if readme_err is not None and readme_err.meta.get("status") != 404:  # 404 means the repo has no README
+        meta["warnings"] = [f"The README could not be read: {readme_err.error_message}"]
+    elif isinstance(readme_data, dict) and readme_data.get("size") and not readme_data.get("content"):
+        meta["warnings"] = [f"The README is too large for the API and is missing here; read {readme_data.get('download_url') or 'the repo page'}"]
     if isinstance(readme_data, dict) and readme_data.get("content"):
         raw_content = str(readme_data["content"])
         if readme_data.get("encoding") == "base64":
-            readme_text = base64.b64decode(raw_content).decode("utf-8", errors="replace")
+            readme_text, lost = decode_text(base64.b64decode(raw_content))
+            if garbled_note(lost, "README"):
+                meta["warnings"] = garbled_note(lost, "README")
         else:
             readme_text = raw_content
 
@@ -276,7 +283,7 @@ def _fetch_repo(
         content="\n".join(lines).strip(),
         error_code=ErrorCode.OK,
         duration_ms=_elapsed_ms(started_at),
-        meta={"kind": "repo", "repo": full_name},
+        meta={**meta, "repo": full_name},
     )
 
 
@@ -306,6 +313,8 @@ def _fetch_issue_or_pull(
             error_message=f"Unexpected GitHub {kind} payload",
             duration_ms=_elapsed_ms(started_at),
         )
+    if kind == "issue" and item_data.get("pull_request"):  # an /issues/ link also opens pull requests
+        return _fetch_issue_or_pull("pull", owner, repo, number, cfg, requester, started_at)
 
     comments_data, comments_err = _request_json(
         f"{_API_BASE}/repos/{owner}/{repo}/issues/{number}/comments?per_page={_MAX_COMMENTS}",
@@ -340,9 +349,13 @@ def _fetch_issue_or_pull(
     if body:
         lines.extend(["", body])
 
-    comments_md, gaps = _render_comments(
-        comments_data, int(item_data.get("comments") or 0), int(item_data.get("review_comments") or 0)
-    )
+    if comments_err is not None:
+        gaps = [f"Comments could not be read: {comments_err.error_message}"]
+        comments_md = f"## Comments\n\n> {gaps[0]}"
+    else:
+        comments_md, gaps = _render_comments(
+            comments_data, int(item_data.get("comments") or 0), int(item_data.get("review_comments") or 0)
+        )
     if comments_md:
         lines.extend(["", comments_md])
 
@@ -414,12 +427,13 @@ def search(
     """Search GitHub repositories sorted by stars descending."""
     del opts
     started_at = time.monotonic()
+    limit, cap_note = clamp_limit(limit, 100)
     qs = urlencode(
         {
             "q": query,
             "sort": "stars",
             "order": "desc",
-            "per_page": max(1, int(limit)),
+            "per_page": limit,
         }
     )
     data, err = _request_json(f"{_API_BASE}/search/repositories?{qs}", cfg, requester)
@@ -442,5 +456,13 @@ def search(
         content=_format_repo_list(f"GitHub Search: {query}", items[: int(limit)]),
         error_code=ErrorCode.OK,
         duration_ms=_elapsed_ms(started_at),
-        meta={"query": query, "count": len(items[: int(limit)])},
+        meta={
+            "query": query,
+            "count": len(items[: int(limit)]),
+            "warnings": [
+                *cap_note.get("warnings", []),
+                *(["GitHub marked this search as incomplete (it timed out on their side); retry for the rest"]
+                  if data.get("incomplete_results") else []),
+            ],
+        },
     )
