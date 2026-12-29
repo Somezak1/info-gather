@@ -846,6 +846,14 @@ class GatherRouter:
                 asr_summary: dict[str, Any] | None = None
                 media_mode: dict[str, Any] | None = None
                 warnings: list[str] = self._detect_fallback_degradation(attempts, adapter_name)
+                if mode == "search" and not warnings:
+                    # Each search source holds different items, so an unanswered one is a gap even at equal fidelity.
+                    warnings = [
+                        f"{a['adapter']} could not be searched ({a['error_code']}): {str(a['message'] or '')[:160]}; "
+                        f"these results come from {adapter_name} only"
+                        for a in attempts[:-1]
+                        if a["status"] != "skipped_not_installed" and a["error_code"] != ErrorCode.EMPTY.value
+                    ]
                 warnings.extend(last_meta.get("warnings") or [])
                 partial_error: dict[str, Any] | None = None
                 partial_status = "partial_media_failed"

@@ -9,9 +9,11 @@ import subprocess
 import time
 from typing import Any
 
-from tools.gather.adapters.base import INTERSTITIAL_MARKERS, AdapterResult, ErrorCode
+from tools.gather.adapters.base import INTERSTITIAL_MARKERS, AdapterResult, ErrorCode, login_redirect, visible_len
 
 _DEFAULT_PACKAGE = "firecrawl-cli@latest"
+_MIN_VISIBLE_CHARS = 40  # same floor as the rendered-browser step
+_SNIPPET_CHARS = 300
 _BLOCKED_OR_QUOTA_RE = re.compile(
     r"\b(?:402|403|429)\b"
     r"|too\s+many\s+requests"
@@ -111,7 +113,7 @@ def _format_search_list(items: list[Any]) -> str:
             if url:
                 lines.append(f"   {url}")
             if snippet:
-                lines.append(f"   {snippet[:300]}")
+                lines.append(f"   {snippet[:_SNIPPET_CHARS]}{'…' if len(snippet) > _SNIPPET_CHARS else ''}")
         else:
             lines.append(f"{idx}. {item}")
     return "\n".join(lines).strip()
@@ -225,6 +227,8 @@ def _run_firecrawl(
         page = payload.get("metadata") if isinstance(payload, dict) else None
         if isinstance(page, dict) and int(page.get("statusCode") or 0) >= 400:
             payload = {"error": f"HTTP {page['statusCode']}"}  # the site answered with an error page
+        elif isinstance(page, dict) and login_redirect(str(meta.get("url") or ""), str(page.get("url") or "")):
+            payload = {"error": f"Redirected to a login page: {page['url'].split('?')[0]}"}
         if isinstance(payload, dict) and (payload.get("success") is False or payload.get("error")):
             err_msg = str(payload.get("error") or combined)
             code = (
@@ -241,6 +245,8 @@ def _run_firecrawl(
                 duration_ms=_elapsed_ms(started_at),
                 meta=meta,
             )
+        if subargs[0] == "search" and isinstance(payload, dict) and isinstance(payload.get("data"), dict):
+            payload = {"data": payload["data"].get("web") or []}  # drop the tool adverts sent along
         if payload is not None:
             if _is_empty_payload(payload):
                 return AdapterResult(
@@ -260,13 +266,13 @@ def _run_firecrawl(
                 elif isinstance(node, dict) and isinstance(node.get("web"), list):
                     meta = {**meta, "count": len(node["web"])}
 
-    if not content.strip():
+    if not content.strip() or (subargs[0] == "scrape" and visible_len(content) < _MIN_VISIBLE_CHARS):
         return AdapterResult(
             ok=False,
             adapter="firecrawl_cli",
             content="",
             error_code=ErrorCode.EMPTY,
-            error_message="firecrawl-cli produced empty content",
+            error_message=f"firecrawl-cli got only {visible_len(content)} visible characters",
             duration_ms=_elapsed_ms(started_at),
             meta=meta,
         )
@@ -300,10 +306,11 @@ def search(
     which: Any = shutil.which,
     **opts: Any,
 ) -> AdapterResult:
-    """Search the web using `npx -y firecrawl-cli@latest search <query> --limit <n>`."""
+    """Search the web using `npx -y firecrawl-cli@latest search <query> --limit <n> --json --no-highlights`."""
     count = max(1, int(limit))
     return _run_firecrawl(
-        ["search", query, "--limit", str(count)],
+        # Highlights are raw page chunks full of image links; plain snippets say what the page is about.
+        ["search", query, "--limit", str(count), "--json", "--no-highlights"],
         cfg,
         runner,
         which,

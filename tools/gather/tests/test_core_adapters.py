@@ -226,10 +226,10 @@ class TestGitHubApiAdapter(unittest.TestCase):
         self.assertIn("# Awesome Tool", res.content)
         self.assertEqual(calls[0][1].get("Authorization"), "Bearer ghp_test_token")
 
-    def test_fetch_issue_with_capped_10_comments_and_pull_request(self) -> None:
+    def test_fetch_issue_with_capped_100_comments_and_pull_request(self) -> None:
         comments = [
             {"user": {"login": f"user{i}"}, "created_at": "2026-12-01T00:00:00Z", "body": f"Comment body {i}"}
-            for i in range(15)
+            for i in range(105)
         ]
 
         def fake_requester(url: str, headers: dict[str, str], timeout: int):
@@ -272,8 +272,8 @@ class TestGitHubApiAdapter(unittest.TestCase):
         res_issue = github_api.fetch("https://github.com/org/proj/issues/42", {}, requester=fake_requester)
         self.assertTrue(res_issue.ok)
         self.assertIn("Fix race condition", res_issue.content)
-        self.assertIn("Comment body 9", res_issue.content)
-        self.assertNotIn("Comment body 10", res_issue.content)
+        self.assertIn("Comment body 99", res_issue.content)
+        self.assertNotIn("Comment body 100", res_issue.content)
 
         res_pr = github_api.fetch("https://github.com/org/proj/pull/7", {}, requester=fake_requester)
         self.assertTrue(res_pr.ok)

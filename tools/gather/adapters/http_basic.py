@@ -10,7 +10,7 @@ from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import urlparse
 
-from tools.gather.adapters.base import INTERSTITIAL_MARKERS, AdapterResult, ErrorCode
+from tools.gather.adapters.base import INTERSTITIAL_MARKERS, AdapterResult, ErrorCode, login_redirect
 
 _SKIP_TAGS = frozenset({"script", "style", "nav", "noscript", "footer"})
 _BLOCK_TAGS = frozenset(
@@ -49,14 +49,13 @@ _BLOCK_TAGS = frozenset(
         "ul",
     }
 )
-_PLAIN_MIME_TYPES = frozenset(
-    {
-        "text/plain",
-        "application/json",
-        "text/markdown",
-        "text/x-markdown",
-    }
+PLAIN_FILE_RE = re.compile(
+    r"\.(?:txt|md|rst|log|jsonl?|csv|tsv|xml|rss|atom|ya?ml|toml|ini|cfg|conf|sql|sh|py|ipynb|jsx?|tsx?|css|java|kt|swift"
+    r"|c|h|cc|cpp|hpp|rs|go|rb|r|jl|lua|tex|bib|diff|patch)$",
+    re.IGNORECASE,
 )
+# GitHub's code view loses every line's indentation; the raw file is exact.
+_GITHUB_BLOB_RE = re.compile(r"^https?://(?:www\.)?github\.com/([^/]+/[^/]+)/blob/")
 _DEFAULT_USER_AGENT = "Mozilla/5.0 (compatible; gather/1.0)"
 _MIN_HTML_CHARS = 400
 
@@ -143,9 +142,14 @@ def _decode_bytes(data: bytes, content_type: str) -> str:
         return data.decode("utf-8", errors="replace")
 
 
-def _is_plain_content_type(content_type: str) -> bool:
+def is_plain_file(content_type: str, url: str) -> bool:
+    """True for text that must be kept verbatim, i.e. anything textual that is not a web page."""
     mime = content_type.split(";", 1)[0].strip().lower()
-    return mime in _PLAIN_MIME_TYPES or mime.endswith("+json")
+    if mime in ("text/html", "application/xhtml+xml"):
+        return False
+    if mime.startswith("text/") or mime.endswith(("json", "xml", "yaml", "toml", "javascript")):
+        return True
+    return mime == "application/octet-stream" and bool(PLAIN_FILE_RE.search(urlparse(url).path))
 
 
 def _open_request(req: urllib.request.Request, timeout_sec: int, opener: Any) -> Any:
@@ -182,8 +186,9 @@ def fetch(
 
     timeout_sec = int(cfg.get("timeout_sec", 20))
     user_agent = str(cfg.get("user_agent", _DEFAULT_USER_AGENT))
+    raw_url = _GITHUB_BLOB_RE.sub(r"https://raw.githubusercontent.com/\1/", url)
     req = urllib.request.Request(
-        url,
+        raw_url,
         headers={
             "User-Agent": user_agent,
             "Accept": (
@@ -264,9 +269,22 @@ def fetch(
             meta={"url": url},
         )
 
+    if login_redirect(url, final_url):
+        return AdapterResult(
+            ok=False,
+            adapter="http_basic",
+            content="",
+            error_code=ErrorCode.EMPTY,
+            error_message=f"Redirected to a login page: {final_url.split('?')[0]}",
+            duration_ms=_elapsed_ms(started_at),
+            meta={"status": status, "url": final_url, "content_type": content_type},
+        )
+
     raw_text = _decode_bytes(raw_bytes, content_type)
-    if _is_plain_content_type(content_type):
+    if is_plain_file(content_type, url):
         body = raw_text.strip()
+        if raw_url != url and re.fullmatch(r"\S*(?:/\S+|\.[A-Za-z]\w*)", raw_text[:300]):  # GitHub serves a link as its bare target path
+            body = f"> Probably a symbolic link; this is the path it points to, not the file's content.\n\n{body}"
         if not body:
             return AdapterResult(
                 ok=False,
@@ -290,6 +308,7 @@ def fetch(
                 "url": final_url,
                 "content_type": content_type,
                 "title": title,
+                "plain": True,
             },
         )
 

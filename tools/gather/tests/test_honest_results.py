@@ -12,6 +12,7 @@ from unittest import mock
 
 from tools.gather import rights
 from tools.gather.adapters import (
+    academic_api,
     bsk_adapter,
     firecrawl_cli,
     github_api,
@@ -21,7 +22,7 @@ from tools.gather.adapters import (
     scrapling_cli,
     ytdlp_adapter,
 )
-from tools.gather.adapters.base import AdapterResult, ErrorCode
+from tools.gather.adapters.base import AdapterResult, ErrorCode, login_redirect
 from tools.gather.config import load_policy
 from tools.gather.gather import _cmd_doctor, _handle_trace_cmd, _inspect_cookie_file
 from tools.gather.guard import RateGuard
@@ -187,6 +188,11 @@ class TestHonestResults(unittest.TestCase):
         self.assertNotIn(": 0", text)
         self.assertIn("comments: 7", text)
 
+        posts = [{"text": "Shop now", "card": {"name": "unified_card"}}, {"text": "real", "card": {"name": "summary"}}, {"text": "plain"}]
+        text = opencli_adapter._format_opencli_markdown("twitter", "search", posts, "")
+        self.assertEqual(text.count("likely a paid advert"), 1)
+        self.assertLess(text.index("likely a paid advert"), text.index("**real**"))
+
     def test_unread_x_video_is_labelled(self) -> None:
         fetch = lambda body: self._router(opencli=_ok("opencli", body)).run_fetch("https://x.com/a/status/1")
         self.assertEqual(fetch("post https://video.twimg.com/a.mp4")["media_mode"]["label_zh"], "仅看元数据")
@@ -258,7 +264,7 @@ class TestHonestResults(unittest.TestCase):
 
         scrape = lambda cfg, **k: firecrawl_cli.fetch("https://e.org/x", cfg, **k)
         search = lambda cfg, **k: firecrawl_cli.search("q", 3, cfg, **k)
-        page = {"markdown": "This page returned a 500", "metadata": {"statusCode": 500}}
+        page = {"markdown": "This page explains what it means when a server returned a 500", "metadata": {"statusCode": 500}}
         self.assertEqual(run(scrape, json.dumps(page)).error_message, "HTTP 500")
         self.assertTrue(run(scrape, json.dumps({**page, "metadata": {"statusCode": 200}})).ok)
         self.assertTrue(run(search, "1. Making sure you're not a bot!\n2. real hit").ok)
@@ -271,6 +277,226 @@ class TestHonestResults(unittest.TestCase):
         # A check page without a known marker must leave the browser step its turn.
         stub = io.BytesIO(b"<body>" + b"checking " * 20 + b"</body>")
         self.assertEqual(http_basic.fetch("https://e.org/x", {}, opener=lambda *a, **k: stub).error_code, ErrorCode.EMPTY)
+
+    def test_login_and_crash_pages_are_not_content(self) -> None:
+        page = "Sign in to continue. " * 60
+        for final, blocked in (
+            ("https://e.org/login?next=%2Fsettings", True),
+            ("https://accounts.e.org/v3/signin/identifier", True),
+            ("https://e.org/users/sign_in", True),
+            ("https://accounts.e.org/ServiceLogin", True),
+            ("https://e.org/user-login", True),
+            ("https://e.org/index.php/Special:UserLogin", True),
+            ("https://e.org/session/new", True),
+            ("https://e.org/oauth2/v1/authorize?client=1", True),
+            ("https://e.org/authwall?x=1", True),
+            ("https://e.org/settings/session", False),
+            ("https://e.org/settings/how-to-fix-login-errors", False),
+        ):
+            with self.subTest(final=final):
+                self.assertEqual(login_redirect("https://e.org/settings", final), blocked)
+        self.assertFalse(login_redirect("https://e.org/login", "https://e.org/login"))  # asked for that page
+
+        def runner(cmd, **_):
+            Path(cmd[4]).write_text(page, encoding="utf-8")
+            return _proc(stderr="INFO: Fetched (302) <GET https://e.org/s>\nINFO: Fetched (200) <GET https://e.org/login?next=s> (referer: x)")
+
+        res = scrapling_cli.fetch_http("https://e.org/s", {}, runner=runner, which=lambda b: "/bin/s")
+        self.assertEqual((res.ok, res.error_message), (False, "Redirected to a login page: https://e.org/login"))
+
+        reply = io.BytesIO(f"<body><p>{page}</p></body>".encode())
+        reply.geturl = lambda: "https://e.org/login?next=s"
+        self.assertFalse(http_basic.fetch("https://e.org/s", {}, opener=lambda *a, **k: reply).ok)
+
+        scrape = {"markdown": page, "metadata": {"statusCode": 200, "url": "https://accounts.e.org/page/login?x=1"}}
+        res = firecrawl_cli.fetch("https://e.org/s", {}, runner=lambda cmd, **_: _proc(json.dumps(scrape)), which=lambda b: b)
+        self.assertFalse(res.ok)
+
+        crash = "menu Home Competitions " * 20 + "Something went wrong and this page crashed!"
+        self.assertFalse(self._scrape(crash, fetch=scrapling_cli.fetch_stealth).ok)
+
+    def test_firecrawl_one_line_stub_is_not_a_page(self) -> None:
+        run = lambda text: firecrawl_cli.fetch(
+            "https://e.org/x", {}, runner=lambda cmd, **_: _proc(json.dumps({"markdown": text})), which=lambda b: b
+        )
+        self.assertEqual(run("Parameter error").error_code, ErrorCode.EMPTY)
+        self.assertTrue(run("A short but real page, for example a notice with one full sentence in it.").ok)
+
+    def test_plain_files_stay_exactly_as_published(self) -> None:
+        def served(body: str, content_type: str):
+            meta = {"content_type": content_type, "plain": http_basic.is_plain_file(content_type, "https://e.org/a")}
+            return lambda url, cfg: AdapterResult(True, "http_basic", body, ErrorCode.OK, meta=meta)
+
+        exact = '{"author_email": null}'
+        mangled = '{"author\\_email": null}' + " " * 5 + "x" * 500
+        with mock.patch.object(http_basic, "fetch", served(exact, "application/json")):
+            self.assertEqual(self._scrape(mangled).content, exact)
+        with mock.patch.object(http_basic, "fetch", served("a web page", "text/html")):
+            res = self._scrape(mangled)
+        self.assertIn("author", res.content)  # not a plain file after all
+        self.assertNotIn("warnings", res.meta)
+        with mock.patch.object(http_basic, "fetch", _fail("http_basic", ErrorCode.BLOCKED_ANTIBOT)):
+            self.assertIn("indentation", self._scrape(mangled).meta["warnings"][0])  # only the altered copy is left
+        with mock.patch.object(http_basic, "fetch", side_effect=AssertionError("normal pages need no second request")):
+            self.assertTrue(self._scrape("[Skip to content](#c) " + "word " * 120).ok)
+
+        table = "  A    B\n  1    2\n"
+        runner = lambda *a, **k: self.fail("a .txt file needs no Markdown conversion")
+        with mock.patch.object(http_basic, "fetch", served(table, "text/plain")):
+            res = scrapling_cli.fetch_http("https://e.org/rfc.txt", {}, runner=runner, which=lambda b: "/bin/s")
+        self.assertEqual((res.adapter, res.content), ("scrapling_http", table))
+
+        seen: list[str] = []
+
+        def opener(req, timeout):
+            seen.append(req.full_url)
+            body = io.BytesIO(b"def f():\n    return 1\n")
+            body.headers = {"Content-Type": "text/plain; charset=utf-8"}
+            return body
+
+        for content_type, url, plain in (
+            ("text/yaml", "https://e.org/a", True),
+            ("application/x-ndjson", "https://e.org/a", True),
+            ("application/toml", "https://e.org/a", True),
+            ("application/octet-stream", "https://e.org/a/deploy.yaml", True),
+            ("application/octet-stream", "https://e.org/a/model.bin", False),
+            ("text/html; charset=utf-8", "https://e.org/readme.md", False),
+            ("application/xhtml+xml", "https://e.org/a", False),
+            ("application/pdf", "https://e.org/a.txt", False),
+        ):
+            with self.subTest(content_type=content_type, url=url):
+                self.assertEqual(http_basic.is_plain_file(content_type, url), plain)
+
+        code = http_basic.fetch("https://github.com/o/r/blob/main/a/b.py", {}, opener=opener).content
+        self.assertEqual(seen, ["https://raw.githubusercontent.com/o/r/main/a/b.py"])
+        self.assertIn("\n    return 1", code)
+        self.assertNotIn("symbolic link", code)
+
+        for body, linked in ((b"Documentation/notes/2.0.txt", True), (b"8.3.1", False)):
+            reply = io.BytesIO(body)
+            reply.headers = {"Content-Type": "text/plain"}
+            page = http_basic.fetch("https://github.com/o/r/blob/main/NOTES", {}, opener=lambda *a, **k: reply).content
+            self.assertEqual("symbolic link" in page, linked, body)
+
+    def test_github_thread_says_how_many_comments_are_missing(self) -> None:
+        def thread(total: int, served: int, review: int = 0) -> AdapterResult:
+            item = {"number": 1, "title": "t", "state": "closed", "comments": total, "review_comments": review}
+            comments = [{"user": {"login": "u"}, "body": f"c{i}"} for i in range(served)]
+            call = lambda url, *a: (200, {}, json.dumps(comments if "/comments" in url else item).encode())
+            return github_api.fetch("https://github.com/o/r/pull/1", {}, requester=call)
+
+        full = thread(89, 89)
+        self.assertIn("c88", full.content)
+        self.assertIn("## Comments (89)", full.content)
+        self.assertNotIn("warnings", full.meta)
+        for res, gap in (
+            (thread(240, 100), "Only the oldest 100 of 240 comments are shown"),
+            (thread(5, 0), "Only the oldest 0 of 5 comments are shown"),
+            (thread(0, 0, review=3), "3 code review comments are not shown"),
+        ):
+            self.assertIn(gap, res.content)
+            self.assertIn(gap, res.meta["warnings"][0])
+        self.assertNotIn("## Comments", thread(0, 0).content)
+
+    def test_search_says_when_results_are_not_what_was_asked(self) -> None:
+        entry = "<entry><id>http://arxiv.org/abs/2001.00001v1</id><title>Loose hit</title></entry>"
+        feed = lambda body: f'<feed xmlns="http://www.w3.org/2005/Atom">{body}</feed>'.encode()
+        loose = lambda url, *a: (200, {}, feed("" if "AND" in url else entry))
+        res = academic_api.search_arxiv("alpha beta", 5, {}, requester=loose)
+        self.assertIn("found nothing when every word was required", res.meta["warnings"][0])
+        self.assertIn("found nothing when every word was required", res.content)
+        # arXiv answers 0 hits as soon as one of these words is required.
+        self.assertEqual(academic_api._build_arxiv_search_expr("retrieval of code")[0], "all:retrieval AND all:code")
+        self.assertEqual(academic_api._build_arxiv_search_expr("to be")[0], "all:to AND all:be")
+        strict = academic_api.search_arxiv("alpha beta", 5, {}, requester=lambda *a: (200, {}, feed(entry)))
+        self.assertNotIn("warnings", strict.meta)
+
+        busy = {"error": {"code": "cirrussearch-too-busy-error", "info": "Search is currently too busy."}}
+        res = open_media.search_wikimedia("q", 3, {}, requester=lambda *a: (200, {}, json.dumps(busy).encode()))
+        self.assertEqual((res.error_code, "too busy" in res.error_message), (ErrorCode.EXEC_ERROR, True))
+        search = lambda code: self._router(wikimedia=_fail("wikimedia", code, "too busy"), nasa=_ok("nasa")).run_search("media", "q")
+        self.assertIn("wikimedia", search(ErrorCode.EXEC_ERROR)["warnings"][0])
+        self.assertNotIn("warnings", search(ErrorCode.EMPTY))  # really no match there
+
+    def test_web_search_lists_web_pages_only(self) -> None:
+        reply = {"success": True, "data": {
+            "tools": [{"provider": "pypi-org", "description": "Find every package"}],
+            "web": [{"url": "https://e.org/a", "title": "A", "description": "word " * 100}],
+        }}
+
+        def runner(cmd, **_):
+            self.assertIn("--json", cmd)
+            return _proc(json.dumps(reply))
+
+        res = firecrawl_cli.search("q", 3, {}, runner=runner, which=lambda b: b)
+        self.assertNotIn("Find every package", res.content)
+        self.assertEqual(res.meta["count"], 1)
+        self.assertTrue(res.content.endswith("…"))  # a cut snippet looks cut
+        del reply["data"]["web"]
+        self.assertEqual(firecrawl_cli.search("q", 3, {}, runner=runner, which=lambda b: b).error_code, ErrorCode.EMPTY)
+
+    def test_nasa_image_link_is_the_largest_version(self) -> None:
+        link = lambda name, width: {"href": f"http://images-assets.nasa.gov/image/P/P~{name}", "width": width, "render": "image"}
+        item = {"data": [{"nasa_id": "P", "title": "t", "media_type": "image"}],
+                "links": [link("small.jpg", 640), link("thumb.jpg", 640), link("orig.jpg", 1760), link("orig.tif", 9000)]}
+        reply = json.dumps({"collection": {"items": [item]}}).encode()
+        res = open_media.search_nasa("q", 1, {}, requester=lambda *a: (200, {}, reply))
+        self.assertIn("P~orig.jpg", res.content)
+        self.assertIn("dimensions: 1760", res.content)
+
+    def test_licence_of_a_repository_copy_is_not_the_papers_licence(self) -> None:
+        work = {"id": "https://openalex.org/W1", "display_name": "t", "primary_location": {"license": None},
+                "best_oa_location": {"license": "cc-by-nc", "version": "submittedVersion", "source": {"display_name": "HAL"}}}
+        licence = lambda: academic_api._extract_openalex_fields(work)["license"]
+        self.assertEqual(licence(), "cc-by-nc (only the submittedVersion copy at HAL)")
+        work["best_oa_location"]["version"] = None
+        self.assertEqual(licence(), "cc-by-nc (only the copy at HAL, version unknown)")
+        work["best_oa_location"]["version"] = "publishedVersion"
+        self.assertEqual(licence(), "cc-by-nc")
+        work["primary_location"]["license"] = "cc-by"
+        self.assertEqual(licence(), "cc-by")
+
+    def test_video_page_says_what_was_not_read(self) -> None:
+        def fetch(url: str, info: dict, sub: str | None = None) -> AdapterResult:
+            def runner(cmd, **_):
+                out = Path(cmd[cmd.index("-o") + 1])
+                out.with_name("v.info.json").write_text(json.dumps({"title": "t", **info}))
+                if sub:
+                    out.with_name(f"v.{sub}.vtt").write_text("WEBVTT\n\n00:00.000 --> 00:01.000\nhello\n")
+                return _proc()
+
+            return ytdlp_adapter.fetch(url, {}, channel="youtube", runner=runner, which=lambda b: b)
+
+        yt = "https://www.youtube.com/watch?v=v"
+        other = fetch(yt, {"subtitles": {"ja": [{}], "es": [{}], "live_chat": [{}]}}).content
+        self.assertIn("- Subtitles: not downloaded; the video offers ja, es\n", other)
+        self.assertNotIn("- Subtitles:", fetch(yt, {}).content)
+        self.assertIn("- Subtitles: en\n", fetch(yt, {"subtitles": {"en": [{}]}}, "en").content)
+        self.assertIn("- Subtitles: en (auto-generated, may contain errors)", fetch(yt, {"language": "en"}, "en").content)
+        self.assertIn("machine-translated from ko", fetch(yt, {"language": "ko"}, "zh-Hans").content)
+
+        bili = "https://www.bilibili.com/video/BV1"
+        part = fetch(bili, {"id": "BV1_p1"})
+        self.assertIn("only part 1", part.meta["warnings"][0])
+        self.assertIn("only part 1", part.content)
+        self.assertNotIn("warnings", fetch(bili + "?p=3", {"id": "BV1_p3"}).meta)
+        self.assertNotIn("warnings", fetch(bili, {"id": "BV1"}).meta)
+
+    def test_playlist_is_listed_instead_of_read_as_one_video(self) -> None:
+        def runner(cmd, **_):
+            self.assertIn("--flat-playlist", cmd)
+            self.assertEqual(cmd[-1], "https://www.youtube.com/playlist?list=PL1")
+            return _proc('{"id": "a", "title": "First"}\n{"id": "b", "title": "Second"}\n')
+
+        res = ytdlp_adapter.fetch("https://www.youtube.com/playlist?list=PL1", {}, runner=runner, which=lambda b: b)
+        self.assertIn("a list of 2 videos, not one video", res.content)
+        self.assertIn("2. **Second**", res.content)
+        for path, listed in (
+            ("www.youtube.com/@name", True), ("www.youtube.com/@name/videos", True), ("youtube.com/channel/UC1", True),
+            ("music.youtube.com/playlist?list=PL1", True), ("www.youtube.com/watch?v=a&list=PL1", False),
+            ("www.youtube.com/@name/live", False), ("www.youtube.com/shorts/a", False),
+        ):
+            self.assertEqual(bool(ytdlp_adapter._LIST_URL_RE.match(f"https://{path}")), listed, path)
 
 
 def bsk_adapter_handoff(channel, url, cfg, **_):

@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import os
+import re
 import signal
 import subprocess
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
+from urllib.parse import urlparse
 
 DEFAULT_TERMINATE_GRACE_SEC = 3.0
 
-# Text of bot-check pages that are served in place of the requested content.
+# Text of bot-check and crash pages that are served in place of the requested content.
 INTERSTITIAL_MARKERS = (
     "just a moment...",
     "cf-browser-verification",
@@ -23,7 +25,31 @@ INTERSTITIAL_MARKERS = (
     # the same checks as a Chinese-language browser shows them
     "正在检查浏览器",
     "正在确认你是不是机器人",
+    # a script-heavy site's crash page, served with status 200
+    "something went wrong and this page crashed",
 )
+# One word may stand before or after "login" (ServiceLogin, user-login); longer slugs are article titles.
+_LOGIN_SEGMENT_RE = re.compile(
+    r"(?:\w+:)?(?:[a-z]+[-_]?)?(?:log|sign)[-_]?in(?:[-_]page)?(?:\.\w+)?|authwall", re.IGNORECASE
+)
+_LOGIN_PATH_RE = re.compile(r"/sessions?/new\b|/oauth2?/(?:.*/)?authorize\b", re.IGNORECASE)
+
+
+def login_redirect(requested: str, final: str) -> bool:
+    """True when the site sent its login page (judged by URL) instead of the requested page."""
+
+    def is_login(url: str) -> bool:
+        parsed = urlparse(url)
+        parts = [*(parsed.hostname or "").split("."), *parsed.path.split("/")]
+        return bool(_LOGIN_PATH_RE.search(parsed.path)) or any(_LOGIN_SEGMENT_RE.fullmatch(part) for part in parts)
+
+    return is_login(final) and not is_login(requested)
+
+
+def visible_len(markdown: str) -> int:
+    """Count non-whitespace characters, ignoring images and link targets."""
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", markdown)
+    return len(re.sub(r"\s+|(?<=\])\([^)]*\)", "", text))
 
 
 def run_with_graceful_timeout(

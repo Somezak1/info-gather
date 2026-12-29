@@ -184,6 +184,16 @@ def search_wikimedia(
     if err is not None:
         return err
 
+    api_error = (data or {}).get("error")  # MediaWiki reports overload with HTTP 200
+    if api_error:
+        return AdapterResult(
+            ok=False,
+            adapter="wikimedia",
+            content="",
+            error_code=ErrorCode.EXEC_ERROR,
+            error_message=f"Wikimedia Commons API error: {api_error.get('info') or api_error.get('code')}",
+            duration_ms=_elapsed_ms(started_at),
+        )
     pages = ((data or {}).get("query") or {}).get("pages") or {}
     if not isinstance(pages, dict) or not pages:
         return AdapterResult(
@@ -326,11 +336,13 @@ def search_nasa(
         meta = meta_list[0]
         nasa_id = str(meta.get("nasa_id") or "").strip()
         kind = str(meta.get("media_type") or mtype)
-        preview = ""
-        for lnk in raw.get("links") or []:
-            if isinstance(lnk, dict) and lnk.get("href"):
-                preview = _normalize_nasa_url(str(lnk["href"]))
-                break
+        # NASA lists small previews first and the original last; TIFF originals are not usable in edits.
+        links = [
+            lnk for lnk in raw.get("links") or []
+            if isinstance(lnk, dict) and re.search(r"\.(?:jpe?g|png|gif|webp)$", str(lnk.get("href") or ""), re.IGNORECASE)
+        ]
+        best = max(links, key=lambda lnk: int(lnk.get("width") or 0), default={})
+        preview = _normalize_nasa_url(str(best.get("href") or ""))
         if kind == "video":
             dl_url = _resolve_nasa_video_url(str(raw.get("href") or ""), headers, timeout_sec, requester=requester) or preview
         else:
@@ -343,6 +355,7 @@ def search_nasa(
                 "license_url": "https://www.nasa.gov/nasa-brand-center/images-and-media/",
                 "usage_rights": "reusable_with_attribution",
                 "author": str(meta.get("center") or meta.get("photographer") or "NASA"),
+                "dimensions": f"{best['width']}x{best.get('height')}" if kind == "image" and best.get("width") else "",
                 "source_page": f"https://images.nasa.gov/details/{quote(nasa_id)}" if nasa_id else "",
                 "download_url": dl_url,
                 "description": _strip_html(meta.get("description") or ""),

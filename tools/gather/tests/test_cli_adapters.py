@@ -364,7 +364,7 @@ class TestFirecrawlCliAdapter(unittest.TestCase):
         def fake_runner(cmd, **kwargs):
             captured.append((list(cmd), kwargs))
             if "scrape" in cmd:
-                return subprocess.CompletedProcess(cmd, 0, stdout="# Page\n\nFirecrawl content.", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="# Page\n\nFirecrawl content. One more sentence of page text.", stderr="")
             return subprocess.CompletedProcess(cmd, 0, stdout="1. Result One\n   https://example.com/1", stderr="")
 
         cfg = {"binary": "npx", "package": "firecrawl-cli@1.2.3", "timeout_sec": 30}
@@ -393,7 +393,7 @@ class TestFirecrawlCliAdapter(unittest.TestCase):
         self.assertTrue(res_search.ok)
         self.assertEqual(
             captured[1][0],
-            ["/opt/homebrew/bin/npx", "-y", "firecrawl-cli@1.2.3", "search", "agent sandbox", "--limit", "7"],
+            ["/opt/homebrew/bin/npx", "-y", "firecrawl-cli@1.2.3", "search", "agent sandbox", "--limit", "7", "--json", "--no-highlights"],
         )
         self.assertEqual(captured[1][1].get("stdin"), subprocess.DEVNULL)
 

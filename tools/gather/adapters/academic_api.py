@@ -266,6 +266,11 @@ def fetch_arxiv(
 
 
 _ARXIV_TERM_RE = re.compile(r'"[^"]+"|\S+')
+# arXiv does not index these, so requiring one of them always gives 0 hits.
+_ARXIV_STOPWORDS = frozenset(
+    "a an and are as at be but by for if in into is it no not of on or such that the their then there these they"
+    " this to was will with you".split()
+)
 
 
 def _build_arxiv_search_expr(query: str) -> tuple[str, str | None]:
@@ -275,7 +280,8 @@ def _build_arxiv_search_expr(query: str) -> tuple[str, str | None]:
     terms = _ARXIV_TERM_RE.findall(query)
     if len(terms) <= 1:
         return f"all:{query}", None
-    strict = " AND ".join(f"all:{term}" for term in terms)
+    required = [term for term in terms if term.lower() not in _ARXIV_STOPWORDS] or terms
+    strict = " AND ".join(f"all:{term}" for term in required)
     return strict, f"all:{query}"
 
 
@@ -341,7 +347,8 @@ def search_arxiv(
             duration_ms=_elapsed_ms(started_at),
             meta={"query": q, "count": 0},
         )
-    lines = [f"# arXiv Search: {q}", ""]
+    loose_note = f"arXiv found nothing when every word was required for '{q}'; these results may match only some words"
+    lines = [f"# arXiv Search: {q}", "", *([f"> {loose_note}", ""] if relaxed else [])]
     for idx, p in enumerate(papers[:count], start=1):
         cats = ", ".join(p["categories"][:3]) if p["categories"] else "N/A"
         lines.append(f"{idx}. **{p['title']}** (`{p['id']}`, {p['published']}, {cats})")
@@ -353,6 +360,7 @@ def search_arxiv(
     out_meta: dict[str, Any] = {"query": q, "count": len(papers[:count])}
     if relaxed:
         out_meta["relaxed_query"] = True
+        out_meta["warnings"] = [loose_note]
     return AdapterResult(
         ok=True,
         adapter="arxiv",
@@ -404,7 +412,15 @@ def _extract_openalex_fields(work: dict[str, Any]) -> dict[str, Any]:
     ]
     primary = work.get("primary_location") or {}
     source_name = str(((primary.get("source") or {}).get("display_name")) or "N/A")
-    lic = str(primary.get("license") or ((work.get("best_oa_location") or {}).get("license")) or "").strip()
+    lic = str(primary.get("license") or "").strip()
+    copy = work.get("best_oa_location") or {}
+    if not lic and copy.get("license"):
+        lic, version = str(copy["license"]), copy.get("version")
+        host = (copy.get("source") or {}).get("display_name") or "another site"
+        if not version:
+            lic += f" (only the copy at {host}, version unknown)"
+        elif version != "publishedVersion":
+            lic += f" (only the {version} copy at {host})"
     oa_url = str((work.get("open_access") or {}).get("oa_url") or primary.get("pdf_url") or "").strip()
     landing = str(primary.get("landing_page_url") or work.get("doi") or work.get("id") or "").strip()
     doi = str(work.get("doi") or "").strip()

@@ -359,6 +359,13 @@ def _format_opencli_markdown(site: str, verb: str, payload: Any, raw_stdout: str
                 {k: v for k, v in item.items() if v != 0 or k not in unknown} if isinstance(item, dict) else item
                 for item in target
             ]
+        if site == "twitter" and verb == "search":
+            # X mixes promoted posts into the hits; they carry this card type and match no search word.
+            ad = {"ad": "likely a paid advert, not a search hit"}
+            target = [
+                {**ad, **item} if isinstance(item, dict) and "unified_card" in str(item.get("card")) else item
+                for item in target
+            ]
         lines = [f"# OpenCLI {site} {verb}", ""]
         for idx, item in enumerate(target, start=1):
             lines.extend(_render_record_lines(idx, item))

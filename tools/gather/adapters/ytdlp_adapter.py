@@ -35,6 +35,12 @@ _VIDEO_EXTENSIONS = (".mp4", ".mkv", ".webm", ".mov")
 _CLIP_TS_RE = re.compile(r"^(?:(\d{1,2}):)?(\d{1,2}):(\d{2}(?:\.\d+)?)$|^(\d+(?:\.\d+)?)$")
 _DURATION_MD_RE = re.compile(r"(?m)^\s*-\s*(?:\*\*)?Duration(?:\*\*)?:\s*([0-9:]+)\s*$")
 _DURATION_S_MD_RE = re.compile(r"(?m)^\s*-\s*(?:\*\*)?duration_s(?:\*\*)?:\s*([0-9]+(?:\.[0-9]+)?)\s*$")
+# Playlists and channel pages hold many videos; `/@name/live` is a single one.
+_LIST_URL_RE = re.compile(
+    r"^https?://(?:www\.|m\.|music\.)?youtube\.com/(?:playlist\?"
+    r"|(?:@[^/?#]+|(?:channel|c|user)/[^/?#]+)(?:/(?:featured|videos|shorts|streams|playlists))?/?(?:[?#]|$))"
+)
+_MAX_LISTED = 200
 _DEFAULT_MAX_HEIGHT = 480
 _DEFAULT_MAX_MB = 50.0
 
@@ -385,12 +391,26 @@ def _persist_audio(tmp_path: Path, audio_dir: Any) -> str | None:
     return str(dest)
 
 
+def _subtitle_note(info: dict[str, Any], used_lang: str, manual_langs: set[str] | None) -> str:
+    """Say where the transcript came from, or which subtitles exist when none was downloaded."""
+    if not used_lang:
+        offered = [str(k) for k, v in (info.get("subtitles") or {}).items() if v and k not in ("live_chat", "danmaku")]
+        return f"not downloaded; the video offers {', '.join(offered[:12])}" if offered else ""
+    if used_lang in (manual_langs or set()) and not used_lang.startswith("ai-"):
+        return used_lang
+    spoken = str(info.get("language") or "")
+    if spoken and not _lang_matches(used_lang, spoken):
+        return f"{used_lang} (auto-generated and machine-translated from {spoken}, may contain errors)"
+    return f"{used_lang} (auto-generated, may contain errors)"
+
+
 def _render_video_markdown(
     url: str,
     info: dict[str, Any],
     transcript: str,
     include_comments: bool,
     audio_path: str | None = None,
+    notes: list[str] | None = None,
 ) -> str:
     title = info.get("title") or url
     lines = [
@@ -402,6 +422,7 @@ def _render_video_markdown(
         f"- Duration: {_format_duration(info.get('duration_string') or info.get('duration'))}",
         f"- URL: {info.get('webpage_url') or url}",
     ]
+    lines.extend(f"- {note}" for note in notes or [])
     if audio_path:
         lines.append(f"- Audio: {audio_path}")
     description = (info.get("description") or "").strip()
@@ -435,6 +456,8 @@ def fetch(
     **opts: Any,
 ) -> AdapterResult:
     """Extract video metadata, cleaned VTT/SRT subtitles, and optional comments/audio/video."""
+    if _LIST_URL_RE.match(url):
+        return search(url, _MAX_LISTED, cfg, runner=runner, which=which)
     started_at = time.monotonic()
     binary = str(cfg.get("binary", "yt-dlp"))
     resolved = which(binary)
@@ -584,6 +607,7 @@ def fetch(
             else None
         )
         transcript = ""
+        used_lang = ""
         for sub_file in _order_sub_files(sub_files, sub_langs, original_lang=orig_lang, manual_langs=manual_langs):
             raw_sub = sub_file.read_text(encoding="utf-8", errors="replace")
             parsed_text = (
@@ -593,6 +617,7 @@ def fetch(
             )
             if parsed_text:
                 transcript = parsed_text
+                used_lang = _extract_sub_lang(sub_file)
                 break
 
         meta: dict[str, Any] = {"url": info.get("webpage_url") or url, "channel": channel}
@@ -600,6 +625,15 @@ def fetch(
             meta["duration_s"] = float(info["duration"])
         if not transcript and "only available when logged in" in combined_output:
             meta["warnings"] = [f"Subtitles need a valid {channel} login cookie; log in again and re-export the cookie file"]
+        notes: list[str] = []
+        subtitle_note = _subtitle_note(info, used_lang, manual_langs)
+        if subtitle_note:
+            notes.append(f"Subtitles: {subtitle_note}")
+        part = re.search(r"_p(\d+)$", str(info.get("id") or ""))
+        if part and not re.search(r"[?&]p=\d", url):
+            part_note = f"This is only part {part[1]} of a multi-part video; fetch the other parts with ?p=N"
+            notes.append(part_note)
+            meta.setdefault("warnings", []).append(part_note)
         audio_path: str | None = None
         if video:
             raw_videos = sorted(
@@ -687,7 +721,7 @@ def fetch(
             )
 
         markdown = _render_video_markdown(
-            url, info, transcript, include_comments, audio_path=audio_path
+            url, info, transcript, include_comments, audio_path=audio_path, notes=notes
         )
         return AdapterResult(
             ok=True,
@@ -707,7 +741,7 @@ def search(
     which: Any = shutil.which,
     **opts: Any,
 ) -> AdapterResult:
-    """Search YouTube via yt-dlp flat-playlist JSON dump."""
+    """Search YouTube, or list a playlist/channel when `query` is its URL, via yt-dlp's flat JSON dump."""
     del opts
     started_at = time.monotonic()
     binary = str(cfg.get("binary", "yt-dlp"))
@@ -724,7 +758,9 @@ def search(
 
     timeout_sec = int(cfg.get("timeout_sec", 120))
     count = max(1, int(limit))
-    cmd = [resolved, "--dump-json", "--flat-playlist", f"ytsearch{count}:{query}"]
+    is_list = bool(_LIST_URL_RE.match(query))
+    cmd = [resolved, "--dump-json", "--flat-playlist"]
+    cmd += ["--playlist-end", str(count), query] if is_list else [f"ytsearch{count}:{query}"]
 
     try:
         proc = runner(
@@ -791,6 +827,15 @@ def search(
         )
 
     lines = [f"# YouTube Search: {query}", ""]
+    if is_list:
+        names = {str(item.get("playlist_title") or query) for item in items}
+        more = f" (first {count} only)" if len(items) >= count else ""
+        lines = [
+            f"# YouTube list: {names.pop() if len(names) == 1 else query}",
+            "",
+            f"> This is a list of {len(items[:count])} videos, not one video{more}.",
+            "",
+        ]
     for idx, item in enumerate(items[:count], start=1):
         title = item.get("title") or "Untitled"
         channel_name = item.get("channel") or item.get("uploader") or "N/A"

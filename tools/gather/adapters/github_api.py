@@ -15,7 +15,7 @@ from tools.gather.adapters.base import AdapterResult, ErrorCode
 
 _API_BASE = "https://api.github.com"
 _DEFAULT_USER_AGENT = "gather-github-api/1.0"
-_MAX_COMMENTS = 10
+_MAX_COMMENTS = 100  # one API page
 TOKEN_ENV_VARS = ("GITHUB_TOKEN", "GITHUB_PERSONAL_ACCESS_TOKEN", "GH_TOKEN")
 
 
@@ -194,11 +194,19 @@ def _parse_github_url(url: str) -> tuple[str, str, str, int | None] | None:
     return None
 
 
-def _render_comments(comments: Any) -> str:
-    if not isinstance(comments, list) or not comments:
-        return ""
-    lines = ["## Comments", ""]
-    for idx, comment in enumerate(comments[:_MAX_COMMENTS], start=1):
+def _render_comments(comments: Any, total: int, review_total: int) -> tuple[str, list[str]]:
+    """Return `(markdown, gaps)`; each gap names comments that exist but are not included."""
+    shown = comments[:_MAX_COMMENTS] if isinstance(comments, list) else []
+    total = max(total, len(shown))
+    gaps = []
+    if len(shown) < total:
+        gaps.append(f"Only the oldest {len(shown)} of {total} comments are shown; open the page for the newer ones")
+    if review_total:
+        gaps.append(f"{review_total} code review comments are not shown; open the page for them")
+    if not total and not gaps:
+        return "", gaps
+    lines = [f"## Comments ({total})", "", *(f"> {gap}\n" for gap in gaps)]
+    for idx, comment in enumerate(shown, start=1):
         author = ((comment.get("user") or {}).get("login")) or "unknown"
         created = str(comment.get("created_at") or "")[:10]
         body = (comment.get("body") or "").strip()
@@ -206,7 +214,7 @@ def _render_comments(comments: Any) -> str:
         lines.append("")
         lines.append(body or "_No content._")
         lines.append("")
-    return "\n".join(lines).rstrip()
+    return "\n".join(lines).rstrip(), gaps
 
 
 def _fetch_repo(
@@ -332,7 +340,9 @@ def _fetch_issue_or_pull(
     if body:
         lines.extend(["", body])
 
-    comments_md = _render_comments(comments_data)
+    comments_md, gaps = _render_comments(
+        comments_data, int(item_data.get("comments") or 0), int(item_data.get("review_comments") or 0)
+    )
     if comments_md:
         lines.extend(["", comments_md])
 
@@ -342,7 +352,7 @@ def _fetch_issue_or_pull(
         content="\n".join(lines).strip(),
         error_code=ErrorCode.OK,
         duration_ms=_elapsed_ms(started_at),
-        meta={"kind": kind, "repo": f"{owner}/{repo}", "number": number},
+        meta={"kind": kind, "repo": f"{owner}/{repo}", "number": number, **({"warnings": gaps} if gaps else {})},
     )
 
 

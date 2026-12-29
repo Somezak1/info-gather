@@ -8,14 +8,19 @@ import shutil
 import subprocess
 import tempfile
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlparse
 
+from tools.gather.adapters import http_basic
 from tools.gather.adapters.base import (
     INTERSTITIAL_MARKERS as _INTERSTITIAL_MARKERS,
     AdapterResult,
     ErrorCode,
+    login_redirect,
     run_with_graceful_timeout,
+    visible_len,
 )
 
 _STDIO_URL_TOKEN_RE = re.compile(
@@ -24,6 +29,7 @@ _STDIO_URL_TOKEN_RE = re.compile(
 )
 _STDIO_BARE_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _STDIO_FETCHED_STATUS_RE = re.compile(r"\bfetched\s*\(\s*(\d{3})\s*\)", re.IGNORECASE)
+_STDIO_FETCHED_URL_RE = re.compile(r"\bfetched\s*\(\s*\d{3}\s*\)\s*<\w+\s+(\S+)>", re.IGNORECASE)
 _STDIO_FETCHED_200_RE = re.compile(r"\bfetched\s*\(\s*200\s*\)", re.IGNORECASE)
 _STDIO_FETCHED_ANTIBOT_RE = re.compile(
     r"\bfetched\s*\(\s*(?:403|429)\s*\)",
@@ -44,16 +50,22 @@ _SHORT_BODY_LIMIT = 300
 _INTERSTITIAL_BODY_LIMIT = 4000
 # Thinner pages are mostly error, login, loading or bot-check stubs; the rendered-browser step decides.
 _MIN_VISIBLE_CHARS = {"scrapling_http": 400, "scrapling_stealth": 40}
+_JSON_BODY_RE = re.compile(r'\{\s*["}]|\[\s*[\[{"\d\]-]')
 
 
 def _elapsed_ms(started_at: float) -> int:
     return int((time.monotonic() - started_at) * 1000)
 
 
-def _visible_len(markdown: str) -> int:
-    """Count non-whitespace characters, ignoring images and link targets."""
-    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", markdown)
-    return len(re.sub(r"\s+|(?<=\])\([^)]*\)", "", text))
+def _read_as_is(url: str, cfg: dict[str, Any]) -> tuple[AdapterResult | None, list[str]]:
+    """Read a non-HTML file verbatim; Scrapling's Markdown step breaks JSON and drops indentation.
+
+    Returns `(verbatim_result, warnings_for_the_converted_copy)`.
+    """
+    res = http_basic.fetch(url, cfg)
+    if res.ok:
+        return (replace(res, adapter="scrapling_http"), []) if res.meta.get("plain") else (None, [])
+    return None, [f"Could not read this file verbatim ({res.error_code}); symbols and indentation may be altered"]
 
 
 def resolve_binary(cfg: dict[str, Any], which: Any = shutil.which) -> str | None:
@@ -215,8 +227,20 @@ def _run_scrapling(
                 meta={"url": url},
             )
 
+        final_urls = _STDIO_FETCHED_URL_RE.findall(combined)
+        if final_urls and login_redirect(url, final_urls[-1]):
+            return AdapterResult(
+                ok=False,
+                adapter=adapter_name,
+                content="",
+                error_code=ErrorCode.EMPTY,
+                error_message=f"Redirected to a login page: {final_urls[-1].split('?')[0]}",
+                duration_ms=_elapsed_ms(started_at),
+                meta={"url": url},
+            )
+
         clean_content = file_content.strip()
-        visible = _visible_len(clean_content)
+        visible = visible_len(clean_content)
         if visible < _MIN_VISIBLE_CHARS[adapter_name]:
             return AdapterResult(
                 ok=False,
@@ -252,6 +276,12 @@ def fetch_http(
     impersonate = str(opts.get("impersonate") or cfg.get("impersonate") or "chrome")
     timeout_sec = max(1, int(opts.get("timeout_sec") or cfg.get("timeout_sec") or 60))
     ai_targeted = bool(opts.get("ai_targeted", cfg.get("ai_targeted", True)))
+    looks_plain = bool(http_basic.PLAIN_FILE_RE.search(urlparse(url).path))
+    altered: list[str] = []
+    if looks_plain:
+        as_is, altered = _read_as_is(url, cfg)
+        if as_is is not None:
+            return as_is
 
     def build_cmd(bin_path: str, tmp_md_path: str) -> list[str]:
         cmd = [
@@ -273,7 +303,7 @@ def fetch_http(
         )
         return cmd
 
-    return _run_scrapling(
+    res = _run_scrapling(
         adapter_name="scrapling_http",
         url=url,
         cfg=cfg,
@@ -282,6 +312,13 @@ def fetch_http(
         runner=runner,
         which=which,
     )
+    if res.ok and not looks_plain and _JSON_BODY_RE.match(res.content):
+        as_is, altered = _read_as_is(url, cfg)
+        if as_is is not None:
+            return as_is
+    if res.ok and altered:
+        res.meta["warnings"] = altered
+    return res
 
 
 def fetch_stealth(
