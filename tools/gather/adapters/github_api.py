@@ -407,7 +407,7 @@ def fetch(
             error_code=ErrorCode.EMPTY,
             error_message="Unrecognized GitHub URL shape",
             duration_ms=_elapsed_ms(started_at),
-            meta={"url": url},
+            meta={"url": url, "unsupported": True},
         )
 
     kind, owner, repo, number = parsed
@@ -459,10 +459,8 @@ def search(
         meta={
             "query": query,
             "count": len(items[: int(limit)]),
-            "warnings": [
-                *cap_note.get("warnings", []),
-                *(["GitHub marked this search as incomplete (it timed out on their side); retry for the rest"]
-                  if data.get("incomplete_results") else []),
-            ],
+            "warnings": ["GitHub marked this search as incomplete (it timed out on their side); retry for the rest"]
+            if data.get("incomplete_results") else [],
+            **cap_note,
         },
     )

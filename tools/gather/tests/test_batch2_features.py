@@ -415,7 +415,7 @@ class TestTieredVideoModeAndTransparency(unittest.TestCase):
                     adapter="ytdlp",
                     content=f"# Demo\n\n- Duration: 3:00\n- URL: {url}\n\n## Transcript\n\n{body}",
                     error_code=ErrorCode.OK,
-                    meta={"duration_s": state["dur"]},
+                    meta={"duration_s": state["dur"], "subtitles": bool(state["sub"])},
                 )
 
             router = GatherRouter(

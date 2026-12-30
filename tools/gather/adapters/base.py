@@ -23,6 +23,7 @@ INTERSTITIAL_MARKERS = (
     "verifying your browser",
     "making sure you're not a bot",
     "requires a quick verification",
+    "detected unusual activity from your computer network",
     # the same checks as a Chinese-language browser shows them
     "正在检查浏览器",
     "正在确认你是不是机器人",
@@ -74,8 +75,8 @@ def other_page(requested: str, final: str) -> str | None:
 
 
 def clamp_limit(limit: int, cap: int) -> tuple[int, dict[str, Any]]:
-    """Return `(allowed_limit, meta)`; the meta carries a warning when more was asked than the source gives."""
-    note = {"warnings": [f"This source gives at most {cap} results per search; {limit} were requested"]}
+    """Return `(allowed_limit, meta)`; the meta carries a note when more was asked than the source gives."""
+    note = {"notes": [f"This source gives at most {cap} results per search; {limit} were requested"]}
     return max(1, min(cap, int(limit))), note if int(limit) > cap else {}
 
 

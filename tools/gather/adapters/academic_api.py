@@ -268,7 +268,7 @@ def fetch_arxiv(
             "url": papers[0]["abs_url"],
             "arxiv_id": papers[0]["id"],
             "pdf_url": papers[0]["pdf_url"],
-            **({"warnings": [_ABSTRACT_ONLY]} if re.search(r"/(?:pdf|html)/", url) else {}),
+            **({"notes": [_ABSTRACT_ONLY]} if re.search(r"/(?:pdf|html)/", url) else {}),
         },
     )
 
@@ -368,7 +368,7 @@ def search_arxiv(
     out_meta: dict[str, Any] = {"query": q, "count": len(papers[:count]), **cap_note}
     if relaxed:
         out_meta["relaxed_query"] = True
-        out_meta["warnings"] = [loose_note, *out_meta.get("warnings", [])]
+        out_meta["warnings"] = [loose_note]
     return AdapterResult(
         ok=True,
         adapter="arxiv",
@@ -542,7 +542,7 @@ def fetch_openalex(
             "url": f["url"],
             "openalex_id": f["id"],
             "license": f["license"],
-            **({"warnings": ["This paper has been retracted"]} if f["retracted"] else {}),
+            **({"notes": ["This paper has been retracted"]} if f["retracted"] else {}),
         },
     )
 

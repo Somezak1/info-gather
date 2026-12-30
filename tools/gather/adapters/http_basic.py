@@ -12,10 +12,8 @@ from urllib.parse import urlparse
 
 from tools.gather.adapters.base import (
     INTERSTITIAL_MARKERS,
-    LARGER_CHARSET,
     AdapterResult,
     ErrorCode,
-    charset_in,
     decode_text,
     garbled_note,
     login_redirect,
@@ -165,35 +163,6 @@ def html_to_text(html: str) -> tuple[str, str]:
 def _has_antibot_marker(text: str) -> bool:
     lowered = text.lower()
     return any(marker in lowered for marker in INTERSTITIAL_MARKERS)
-
-
-def read_html(url: str, cfg: dict[str, Any]) -> str | None:
-    """Return the source of a web page, or None when a plain request does not get it."""
-    req = urllib.request.Request(
-        url, headers={"User-Agent": str(cfg.get("user_agent", _DEFAULT_USER_AGENT)), "Accept": "text/html,application/xhtml+xml"}
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=min(15, int(cfg.get("timeout_sec") or 15))) as resp:
-            content_type = str(resp.headers.get("Content-Type") or "text/html")
-            return decode_text(resp.read(), content_type)[0] if "html" in content_type.lower() else None
-    except Exception:
-        return None
-
-
-def outside_its_charset(url: str, cfg: dict[str, Any]) -> bool:
-    """True when a page holds characters that the charset in its header lacks; strict parsers stop reading there."""
-    req = urllib.request.Request(url, headers={"User-Agent": str(cfg.get("user_agent", _DEFAULT_USER_AGENT))})
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            charset = charset_in(str(resp.headers.get("Content-Type", "")))
-            if charset not in LARGER_CHARSET:
-                return False  # the usual case; the body is not downloaded a second time
-            resp.read().decode(charset)
-    except UnicodeDecodeError:
-        return True
-    except Exception:
-        return False
-    return False
 
 
 def is_plain_file(content_type: str, url: str) -> bool:
@@ -422,6 +391,7 @@ def fetch(
             "content_type": content_type,
             "title": heading,
             "final_url": final_url,
+            "notes": ["Read as bare text: links, headings, tables and pictures of this page are not marked"],
             **garbled,
         },
     )

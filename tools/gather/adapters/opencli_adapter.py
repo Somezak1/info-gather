@@ -883,6 +883,5 @@ def search(
         runner=runner,
         which=which,
     )
-    if cap_note:
-        res.meta["warnings"] = [*res.meta.get("warnings", []), *cap_note["warnings"]]
+    res.meta.update(cap_note)
     return res

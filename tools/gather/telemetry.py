@@ -283,7 +283,7 @@ def build_task_trace(
                 queries_truncated += 1
 
         route, route_adapters, active_count = _format_route(attempts, err_code or str(run.get("status") or "-"))
-        if (not is_ok) or is_degraded or active_count > 1:
+        if (not is_ok) or warnings or is_degraded or active_count > 1:
             if len(issues) < _TRACE_MAX_ISSUES:
                 issue: dict[str, Any] = {
                     "ch": ch,
@@ -583,7 +583,7 @@ def format_trace_md(trace: dict[str, Any]) -> str:
     if issues:
         lines.extend(["", "## Issues / Fallbacks", ""])
         for iss in issues:
-            tag = f"err={iss['err']}" if iss.get("err") else ("degraded" if iss.get("degraded") else "fallback")
+            tag = f"err={iss['err']}" if iss.get("err") else ("degraded" if iss.get("degraded") else "note" if iss.get("warn") else "fallback")
             warn = f" — {iss['warn']}" if iss.get("warn") else ""
             lines.append(f"- [{iss.get('ch')}/{iss.get('mode')}] `{iss.get('route')}` ({tag}) `{iss.get('target')}`{warn}")
         if trace.get("issues_truncated"):

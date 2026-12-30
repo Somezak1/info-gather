@@ -46,7 +46,7 @@ description: Use when researching technical solutions, architectures, academic p
 
 | Excuse | Reality |
 |---|---|
-| "Raw `curl`/`yt-dlp`/`scrapling`/`WebFetch`/`tavily` is faster" | Skips cookies, `--ai-targeted`, fallbacks, rate/RAM guards, `rights`, `runs.jsonl`. Use `gather`. |
+| "Raw `curl`/`yt-dlp`/`scrapling`/`WebFetch`/`tavily` is faster" | Skips cookies, the hidden-text filter, fallbacks, rate/RAM guards, `rights`, `runs.jsonl`. Use `gather`. |
 | "Cooldown active—query directly or clear it" | Risks bans. Stop channel, log `gather feedback`, report it, pivot via `gather`. |
 | "A channel failed or degraded—just omit it" | Forbidden. Explicitly list every failed, skipped, or degraded channel and its reason. |
 | "Skip the video mode receipt to stay brief" | Forbidden when videos were processed. Always show `直看视频 / 先文后画 / 仅看原生字幕 / 仅看ASR转写 / 仅看元数据`. |

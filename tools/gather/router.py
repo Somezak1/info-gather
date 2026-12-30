@@ -201,7 +201,7 @@ def build_default_registry() -> dict[str, dict[str, Callable[..., AdapterResult]
         "scrapling_http": {
             "fetch": _wrap_fetch(
                 scrapling_cli,
-                "fetch_page",
+                "fetch_http",
                 pass_which=True,
                 is_installed=scrapling_probe,
             ),
@@ -837,6 +837,8 @@ class GatherRouter:
             else:
                 status = "failed"
 
+            if last_meta.get("unsupported") and adapter_name != chain[-1]:
+                continue  # an address that this tool is not made for is no attempt and no failure
             attempts.append(
                 {
                     "adapter": adapter_name,
@@ -848,9 +850,9 @@ class GatherRouter:
             )
             if retryable is None and last_meta.get("retry_after_sec") is not None:
                 retryable = (attempts[-1], last_meta)
-            if last_meta.get("browser_next") and "scrapling_stealth" in (rest := chain[len(attempts):]):
+            if last_meta.get("browser_next") and "scrapling_stealth" in (rest := chain[chain.index(adapter_name) + 1:]):
                 rest.remove("scrapling_stealth")  # unlike http_basic, the browser keeps links and headings
-                chain[len(attempts):] = ["scrapling_stealth", *rest]
+                chain[chain.index(adapter_name) + 1:] = ["scrapling_stealth", *rest]
 
             if res.ok:
                 final_content = res.content
@@ -902,6 +904,10 @@ class GatherRouter:
                         else f"{adapter_name} cannot fetch comments separately; only those in the page text, if any, are included"
                     )
 
+                # Up to here a tool failed or lost something; what follows is about the page or the source itself.
+                degraded = bool(warnings or partial_error is not None)
+                warnings.extend(last_meta.get("notes") or [])
+
                 final_url = str(last_meta.get("final_url") or "")
                 moved = other_page(target, final_url) if mode == "fetch" and final_url else None
                 if moved is not None:
@@ -919,7 +925,6 @@ class GatherRouter:
                     final_content = f"{final_content.rstrip()}\n\n{last_meta['folded']}\n"
 
                 rights_info = rights_mod.infer_channel_rights(channel, final_content, last_meta)
-                degraded = bool(warnings or partial_error is not None)
                 run_ok = partial_error is None
                 run_status = "ok" if run_ok else partial_status
                 written_path = write_output(
@@ -1313,7 +1318,7 @@ class GatherRouter:
             partial_error: dict[str, Any] | None = None
             partial_status: str | None = None
             asr_summary: dict[str, Any] | None = None
-            had_subtitles = asr_mod.has_real_transcript(content)
+            had_subtitles = bool(meta_dict.get("subtitles"))
 
             if asr:
                 prov = asr.strip().lower()
@@ -1364,6 +1369,7 @@ class GatherRouter:
                                 audio_path=audio_path,
                                 model=asr_res.model,
                                 status=asr_res.status,
+                                has_section="subtitles" in meta_dict,
                             )
                             if cleanup_audio and self._cleanup_audio_file(audio_path):
                                 content = asr_mod.mark_audio_cleaned(content, audio_path)

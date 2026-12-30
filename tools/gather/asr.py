@@ -98,11 +98,6 @@ DEFAULT_AI_VOCAB: tuple[str, ...] = (
     "Fusion", "Sandbox", "Workflow", "Plugin", "Plugins", "Checkpoint",
 )
 
-_EMPTY_TRANSCRIPT_MARKERS = {
-    "",
-    "_no subtitles available._",
-    "_no speech detected._",
-}
 _TRANSCRIPT_HEADING_RE = re.compile(
     r"(?m)^##\s+Transcript(?:\s*\([^)]*\))?\s*$"
 )
@@ -189,18 +184,6 @@ def provider_status() -> dict[str, dict[str, Any]]:
     return out
 
 
-def has_real_transcript(markdown: str) -> bool:
-    """Return True if ``markdown`` already holds a non-placeholder ``## Transcript``."""
-    match = _TRANSCRIPT_HEADING_RE.search(markdown)
-    if not match:
-        return False
-    after = markdown[match.end():]
-    next_h2 = _NEXT_H2_RE.search(after)
-    section = after[: next_h2.start()] if next_h2 else after
-    cleaned = section.strip().lower()
-    return cleaned not in _EMPTY_TRANSCRIPT_MARKERS
-
-
 def extract_douyin_play_url(markdown: str) -> tuple[str | None, str | None]:
     """Extract ``(play_url, aweme_id)`` from OpenCLI ``douyin detail`` Markdown."""
     m_url = _PLAY_URL_RE.search(markdown)
@@ -279,15 +262,16 @@ def inject_transcript(
     audio_path: str | None = None,
     model: str = _QWEN_MODEL,
     status: str = "ok",
+    has_section: bool = True,
 ) -> str:
-    """Write ASR transcript into ``## Transcript`` (replacing placeholder if present)."""
+    """Write the ASR text into the ``## Transcript`` section; without `has_section` such a heading is page text."""
     updated = inject_audio_line(markdown, audio_path) if audio_path else markdown
     body = text.strip() if text.strip() else (
         "_No speech detected._" if status == "no_speech" else "_No subtitles available._"
     )
     heading = f"## Transcript (ASR: {model})"
 
-    match = _TRANSCRIPT_HEADING_RE.search(updated)
+    match = _TRANSCRIPT_HEADING_RE.search(updated) if has_section else None
     if match:
         after = updated[match.end():]
         next_h2 = _NEXT_H2_RE.search(after)

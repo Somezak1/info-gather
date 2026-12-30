@@ -129,9 +129,8 @@ class TestMarkdownHelpers(unittest.TestCase):
         self.assertEqual(aid, "7713452897157139775")
         self.assertEqual(asr_mod.extract_douyin_play_url("# Image post\n- images: [a]"), (None, None))
 
-    def test_has_real_transcript_and_inject(self) -> None:
+    def test_inject_transcript(self) -> None:
         empty_md = "# Title\n\n- URL: https://x.test\n\n## Transcript\n\n_No subtitles available._\n\n## Top Comments\n\n1. hi"
-        self.assertFalse(asr_mod.has_real_transcript(empty_md))
         injected = asr_mod.inject_transcript(
             empty_md,
             text="你好 Claude Code。",
@@ -143,11 +142,9 @@ class TestMarkdownHelpers(unittest.TestCase):
         self.assertIn("你好 Claude Code。", injected)
         self.assertNotIn("_No subtitles available._", injected)
         self.assertIn("## Top Comments\n\n1. hi", injected)
-        self.assertTrue(asr_mod.has_real_transcript(injected))
 
         no_sp = asr_mod.inject_transcript("# Note\n\nBody text", text="", status="no_speech")
         self.assertIn("_No speech detected._", no_sp)
-        self.assertFalse(asr_mod.has_real_transcript(no_sp))
 
         cleaned = asr_mod.mark_audio_cleaned(injected, "/tmp/a.m4a")
         self.assertIn("- Audio: (cleaned: a.m4a)", cleaned)
@@ -563,7 +560,7 @@ class TestRouterASRIntegration(unittest.TestCase):
 
             def fake_ytdlp(channel, url, cfg, **opts):
                 ytdlp_calls.append(dict(opts))
-                meta: dict = {}
+                meta: dict = {"subtitles": True}
                 if opts.get("audio"):
                     ap = Path(opts["audio_dir"]) / "vid1.m4a"
                     ap.parent.mkdir(parents=True, exist_ok=True)

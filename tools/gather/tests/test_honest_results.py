@@ -55,12 +55,9 @@ class TestHonestResults(unittest.TestCase):
         registry = {name: {"fetch": fn, "search": fn} for name, fn in adapters.items()}
         return GatherRouter(load_policy(), RateGuard(self.dir / "s.sqlite"), registry, self.dir, sleep_fn=lambda s: None)
 
-    def _scrape(self, body: str, status: int = 200, fetch=scrapling_cli.fetch_http) -> AdapterResult:
-        def runner(cmd, **_):
-            Path(cmd[4]).write_text(body, encoding="utf-8")
-            return _proc(stderr=f"INFO: Fetched ({status}) <GET https://e.org/x>")
-
-        return fetch("https://e.org/x", {"binary": "scrapling"}, runner=runner, which=lambda b: "/bin/s")
+    def _scrape(self, body: str, status: int = 200, fetch=scrapling_cli.fetch_http, **page) -> AdapterResult:
+        reply = _proc(json.dumps({"status": status, "url": "https://e.org/x", "text": body, **page}))
+        return fetch("https://e.org/x", {"binary": "scrapling"}, runner=lambda cmd, **_: reply, which=lambda b: "/bin/s")
 
     def test_error_and_stub_pages_are_not_content(self) -> None:
         page = "word " * 120
@@ -74,6 +71,7 @@ class TestHonestResults(unittest.TestCase):
             ("正在检查浏览器以便让您访问 e.org… " + page, 200, ErrorCode.BLOCKED_ANTIBOT),
             ("正在确认你是不是机器人！" + page, 200, ErrorCode.BLOCKED_ANTIBOT),
             ("Viewing this content requires a quick verification. " + page, 200, ErrorCode.BLOCKED_ANTIBOT),
+            ("We've detected unusual activity from your computer network " + page, 200, ErrorCode.BLOCKED_ANTIBOT),
         ):
             with self.subTest(status=status, body=body[:20]):
                 self.assertEqual(self._scrape(body, status).error_code, code)
@@ -307,11 +305,7 @@ class TestHonestResults(unittest.TestCase):
         self.assertFalse(login_redirect("https://e.org/a", "https://e.org/wiki/Login", page * 5))  # an article about logins
         self.assertFalse(login_redirect("https://e.org/a", "https://e.org/blog/design-in", page))
 
-        def runner(cmd, **_):
-            Path(cmd[4]).write_text(page, encoding="utf-8")
-            return _proc(stderr="INFO: Fetched (302) <GET https://e.org/s>\nINFO: Fetched (200) <GET https://e.org/login?next=s> (referer: x)")
-
-        res = scrapling_cli.fetch_http("https://e.org/s", {}, runner=runner, which=lambda b: "/bin/s")
+        res = self._scrape(page, url="https://e.org/login?next=s")
         self.assertEqual((res.ok, res.error_message), (False, "Redirected to a login page: https://e.org/login"))
 
         reply = io.BytesIO(f"<body><p>{page}</p></body>".encode())
@@ -333,28 +327,12 @@ class TestHonestResults(unittest.TestCase):
         self.assertTrue(run("A short but real page, for example a notice with one full sentence in it.").ok)
 
     def test_plain_files_stay_exactly_as_published(self) -> None:
-        def served(body: str, content_type: str):
-            meta = {"content_type": content_type, "plain": http_basic.is_plain_file(content_type, "https://e.org/a")}
-            return lambda url, cfg: AdapterResult(True, "http_basic", body, ErrorCode.OK, meta=meta)
-
-        exact = '{"author_email": null}'
-        mangled = '{"author\\_email": null}' + " " * 5 + "x" * 500
-        with mock.patch.object(http_basic, "fetch", served(exact, "application/json")):
-            self.assertEqual(self._scrape(mangled).content, exact)
-        with mock.patch.object(http_basic, "fetch", served("a web page", "text/html")):
-            res = self._scrape(mangled)
-        self.assertIn("author", res.content)  # not a plain file after all
-        self.assertNotIn("warnings", res.meta)
-        with mock.patch.object(http_basic, "fetch", _fail("http_basic", ErrorCode.BLOCKED_ANTIBOT)):
-            self.assertIn("indentation", self._scrape(mangled).meta["warnings"][0])  # only the altered copy is left
-        with mock.patch.object(http_basic, "fetch", side_effect=AssertionError("normal pages need no second request")):
-            self.assertTrue(self._scrape("[Skip to content](#c) " + "word " * 120).ok)
-
         table = "  A    B\n  1    2\n"
-        runner = lambda *a, **k: self.fail("a .txt file needs no Markdown conversion")
-        with mock.patch.object(http_basic, "fetch", served(table, "text/plain")):
-            res = scrapling_cli.fetch_http("https://e.org/rfc.txt", {}, runner=runner, which=lambda b: "/bin/s")
-        self.assertEqual((res.adapter, res.content), ("scrapling_http", table))
+        for fetch in (scrapling_cli.fetch_http, scrapling_cli.fetch_stealth):
+            res = self._scrape(table, fetch=fetch, plain=True)
+            self.assertTrue(res.meta["plain"])
+            self.assertTrue(res.content.endswith("\n\n  A    B\n  1    2"), res.content)
+            self.assertEqual(self._scrape(" \n", fetch=fetch, plain=True).error_code, ErrorCode.EMPTY)
 
         seen: list[str] = []
 
@@ -487,7 +465,7 @@ class TestHonestResults(unittest.TestCase):
 
         bili = "https://www.bilibili.com/video/BV1"
         part = fetch(bili, {"id": "BV1_p1"})
-        self.assertIn("only part 1", part.meta["warnings"][0])
+        self.assertIn("only part 1", part.meta["notes"][0])
         self.assertIn("only part 1", part.content)
         self.assertNotIn("warnings", fetch(bili + "?p=3", {"id": "BV1_p3"}).meta)
         self.assertNotIn("warnings", fetch(bili, {"id": "BV1"}).meta)

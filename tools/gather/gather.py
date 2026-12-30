@@ -259,7 +259,7 @@ def _cmd_doctor(
         ("ffprobe", _check_binary("ffprobe"), "brew install ffmpeg"),
         (
             "scrapling",
-            scrapling_cli.resolve_binary(scrapling_cfg),
+            _check_binary(scrapling_cli.resolve_python(scrapling_cfg) or ""),
             (
                 "uv venv --python 3.12 ~/.local/share/scrapling-venv && "
                 "uv pip install --python ~/.local/share/scrapling-venv/bin/python 'scrapling[all]>=0.5.2' && "

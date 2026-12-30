@@ -20,13 +20,6 @@ from tools.gather.adapters.base import AdapterResult, ErrorCode
 
 
 class TestScraplingCliAdapter(unittest.TestCase):
-    def setUp(self) -> None:
-        offline = mock.patch.object(scrapling_cli.http_basic, "fetch", side_effect=lambda url, cfg: AdapterResult(
-            False, "http_basic", "", ErrorCode.EXEC_ERROR, "offline test"
-        ))
-        offline.start()
-        self.addCleanup(offline.stop)
-
     def test_resolve_binary_prefers_executable_path_over_which_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_path = Path(tmpdir)
@@ -64,183 +57,73 @@ class TestScraplingCliAdapter(unittest.TestCase):
             )
             self.assertIsNone(resolved_missing)
 
-    def test_fetch_http_respects_ai_targeted_config_and_cleans_temp_file_on_success(self) -> None:
-        captured_cmds: list[list[str]] = []
-        observed_tmp_paths: list[Path] = []
+    def _fetch(self, fn, answer, cfg: dict | None = None, **opts):
+        """Run `fn` with a fake process: `answer` is the page as the reader prints it, a finished process, or an error."""
+        self.jobs: list[dict] = []
 
-        def fake_runner(cmd, **kwargs):
-            captured_cmds.append(list(cmd))
-            tmp_md = Path(cmd[4])
-            observed_tmp_paths.append(tmp_md)
-            self.assertTrue(tmp_md.exists())
-            tmp_md.write_text("# Scraped Title\n\n" + "Clean AI-targeted body. " * 24, encoding="utf-8")
-            return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+        def runner(cmd, **kwargs):
+            self.assertEqual((cmd[0], cmd[1], Path(cmd[2]).name), ("/opt/scrapling/bin/python", "-I", "page_reader.py"))
+            self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
+            self.jobs.append({**json.loads(cmd[3]), "process_timeout": kwargs["timeout"]})
+            if isinstance(answer, Exception):
+                raise answer
+            if isinstance(answer, subprocess.CompletedProcess):
+                return answer
+            page = {"status": 200, "url": "https://example.com/post", **answer}
+            return subprocess.CompletedProcess(cmd, 0, stdout="a line of the browser\n" + json.dumps(page) + "\n", stderr="")
 
-        res_default = scrapling_cli.fetch_http(
-            "https://example.com/post",
-            {
-                "binary": "/nonexistent/scrapling",
-                "fallback_binary": "scrapling",
-                "impersonate": "firefox",
-                "timeout_sec": 35,
-            },
-            runner=fake_runner,
-            which=lambda name: "/usr/local/bin/scrapling",
-        )
-        self.assertTrue(res_default.ok)
-        self.assertEqual(res_default.adapter, "scrapling_http")
-        self.assertEqual(res_default.error_code, ErrorCode.OK)
-        self.assertIn("Clean AI-targeted body.", res_default.content)
-        cmd = captured_cmds[0]
-        self.assertEqual(cmd[:4], ["/usr/local/bin/scrapling", "extract", "get", "https://example.com/post"])
-        self.assertIn("--ai-targeted", cmd)
-        self.assertIn("--impersonate", cmd)
-        self.assertEqual(cmd[cmd.index("--impersonate") + 1], "firefox")
-        self.assertIn("--timeout", cmd)
-        self.assertEqual(cmd[cmd.index("--timeout") + 1], "35")
-        self.assertFalse(observed_tmp_paths[0].exists())
+        return fn("https://example.com/post", {"binary": "/none", **(cfg or {})}, runner=runner, which=lambda _: "/opt/scrapling/bin/scrapling", **opts)
 
-        res_off = scrapling_cli.fetch_http(
-            "https://example.com/post",
-            {"binary": "/nonexistent/scrapling", "ai_targeted": False},
-            runner=fake_runner,
-            which=lambda name: "/usr/local/bin/scrapling",
-        )
-        self.assertTrue(res_off.ok)
-        self.assertNotIn("--ai-targeted", captured_cmds[1])
+    def test_options_reach_the_reader(self) -> None:
+        page = {"text": "Clean body of the page. " * 24}
+        res = self._fetch(scrapling_cli.fetch_http, page, {"impersonate": "firefox", "timeout_sec": 35})
+        self.assertEqual((res.ok, res.adapter, res.meta["final_url"]), (True, "scrapling_http", "https://example.com/post"))
+        job = self.jobs[0]
+        self.assertEqual((job["browser"], job["ai_targeted"], job["process_timeout"]), (False, True, 40))
+        self.assertEqual(job["options"], {"impersonate": ["firefox"], "timeout": 35, "follow_redirects": True})
+        self._fetch(scrapling_cli.fetch_http, page, {"ai_targeted": False})
+        self.assertFalse(self.jobs[0]["ai_targeted"])
 
-    def test_fetch_http_cleans_temp_file_on_error_antibot_empty_and_timeout(self) -> None:
-        observed_paths: list[Path] = []
+        res = self._fetch(scrapling_cli.fetch_stealth, {"text": "Rendered content of the whole page, and all of its text."}, {"timeout_sec": 45})
+        self.assertEqual((res.ok, res.adapter), (True, "scrapling_stealth"))
+        self.assertTrue(self.jobs[0]["browser"])
+        self.assertEqual(self.jobs[0]["options"], {
+            "network_idle": True, "solve_cloudflare": True, "timeout": 45000,
+            "pierce_shadow": False, "disable_resources": False, "block_ads": True,
+        })
+        cfg = {"disable_resources": True, "block_ads": False, "wait_selector": "main article", "wait_ms": 500}
+        self._fetch(scrapling_cli.fetch_stealth, page, cfg, pierce_shadow=True)
+        given = self.jobs[0]["options"]
+        self.assertEqual((given["pierce_shadow"], given["disable_resources"], given["block_ads"]), (True, True, False))
+        self.assertEqual((given["wait_selector"], given["wait"]), ("main article", 500))
 
-        def fail_timeout(cmd, **kwargs):
-            observed_paths.append(Path(cmd[4]))
-            raise subprocess.TimeoutExpired(cmd=cmd, timeout=10)
-
-        res_to = scrapling_cli.fetch_http(
-            "https://example.com/slow",
-            {"timeout_sec": 10},
-            runner=fail_timeout,
-            which=lambda _: "/usr/local/bin/scrapling",
-        )
-        self.assertFalse(res_to.ok)
-        self.assertEqual(res_to.adapter, "scrapling_http")
-        self.assertEqual(res_to.error_code, ErrorCode.TIMEOUT)
-        self.assertFalse(observed_paths[-1].exists())
-
-        def fail_exec(cmd, **kwargs):
-            observed_paths.append(Path(cmd[4]))
-            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="network reset")
-
-        res_err = scrapling_cli.fetch_http(
-            "https://example.com/err",
-            {},
-            runner=fail_exec,
-            which=lambda _: "/usr/local/bin/scrapling",
-        )
-        self.assertFalse(res_err.ok)
-        self.assertEqual(res_err.error_code, ErrorCode.EXEC_ERROR)
-        self.assertFalse(observed_paths[-1].exists())
-
-        for marker in ("Just a moment...", "cf-browser-verification", "HTTP 403 Forbidden", "HTTP 429 Too Many Requests"):
-            with self.subTest(marker=marker):
-                def antibot_runner(cmd, m=marker, **kwargs):
-                    p = Path(cmd[4])
-                    observed_paths.append(p)
-                    p.write_text(m, encoding="utf-8")
-                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-                res_ab = scrapling_cli.fetch_http(
-                    "https://example.com/cf",
-                    {},
-                    runner=antibot_runner,
-                    which=lambda _: "/usr/local/bin/scrapling",
-                )
-                self.assertFalse(res_ab.ok)
-                self.assertEqual(res_ab.error_code, ErrorCode.BLOCKED_ANTIBOT)
-                self.assertFalse(observed_paths[-1].exists())
-
-        def empty_runner(cmd, **kwargs):
-            p = Path(cmd[4])
-            observed_paths.append(p)
-            p.write_text("   \n\t ", encoding="utf-8")
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-        res_empty = scrapling_cli.fetch_http(
-            "https://example.com/empty",
-            {},
-            runner=empty_runner,
-            which=lambda _: "/usr/local/bin/scrapling",
-        )
-        self.assertFalse(res_empty.ok)
-        self.assertEqual(res_empty.error_code, ErrorCode.EMPTY)
-        self.assertFalse(observed_paths[-1].exists())
-
-    def test_fetch_stealth_passes_ms_timeout_ai_targeted_optional_shadow_and_cleans_up(self) -> None:
-        captured_cmds: list[list[str]] = []
-        observed_paths: list[Path] = []
-
-        def fake_runner(cmd, **kwargs):
-            captured_cmds.append(list(cmd))
-            p = Path(cmd[4])
-            observed_paths.append(p)
-            p.write_text("# Stealth Result\n\nRendered content of the whole page.", encoding="utf-8")
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-        res_default = scrapling_cli.fetch_stealth(
-            "https://example.com/app",
-            {"binary": "/nonexistent/scrapling", "timeout_sec": 45, "pierce_shadow": False},
-            runner=fake_runner,
-            which=lambda _: "/usr/local/bin/scrapling",
-        )
-        self.assertTrue(res_default.ok)
-        self.assertEqual(res_default.adapter, "scrapling_stealth")
-        cmd0 = captured_cmds[0]
-        self.assertEqual(cmd0[:4], ["/usr/local/bin/scrapling", "extract", "fetch", "https://example.com/app"])
-        self.assertIn("--ai-targeted", cmd0)
-        self.assertIn("--network-idle", cmd0)
-        self.assertIn("--solve-cloudflare", cmd0)
-        self.assertNotIn("--pierce-shadow", cmd0)
-        self.assertEqual(cmd0[cmd0.index("--timeout") + 1], "45000")
-        self.assertFalse(observed_paths[0].exists())
-
-        res_shadow = scrapling_cli.fetch_stealth(
-            "https://example.com/shadow",
-            {
-                "binary": "/nonexistent/scrapling",
-                "timeout_sec": 60,
-                "pierce_shadow": False,
-                "disable_resources": True,
-                "block_ads": True,
-                "wait_selector": "main article",
-                "wait_ms": 500,
-                "ai_targeted": False,
-            },
-            pierce_shadow=True,
-            runner=fake_runner,
-            which=lambda _: "/usr/local/bin/scrapling",
-        )
-        self.assertTrue(res_shadow.ok)
-        self.assertIn("--pierce-shadow", captured_cmds[1])
-        self.assertIn("--disable-resources", captured_cmds[1])
-        self.assertIn("--block-ads", captured_cmds[1])
-        self.assertIn("--wait-selector", captured_cmds[1])
-        self.assertEqual(captured_cmds[1][captured_cmds[1].index("--wait") + 1], "500")
-        self.assertNotIn("--ai-targeted", captured_cmds[1])
-        self.assertFalse(observed_paths[1].exists())
-
-        def timeout_runner(cmd, **kwargs):
-            observed_paths.append(Path(cmd[4]))
-            raise subprocess.TimeoutExpired(cmd=cmd, timeout=60)
-
-        res_to = scrapling_cli.fetch_stealth(
-            "https://example.com/timeout",
-            {"binary": "/nonexistent/scrapling"},
-            runner=timeout_runner,
-            which=lambda _: "/usr/local/bin/scrapling",
-        )
-        self.assertFalse(res_to.ok)
-        self.assertEqual(res_to.error_code, ErrorCode.TIMEOUT)
-        self.assertFalse(observed_paths[-1].exists())
+    def test_failures_keep_their_cause(self) -> None:
+        page = {"text": "word " * 200}
+        crash = subprocess.CompletedProcess([], 1, stdout="", stderr="Traceback ...\nCurlError: Could not resolve host: example.com\n")
+        for fn in (scrapling_cli.fetch_http, scrapling_cli.fetch_stealth):
+            for answer, code, words in (
+                (subprocess.TimeoutExpired(cmd="x", timeout=60), ErrorCode.TIMEOUT, "timed out after 60s"),
+                (FileNotFoundError("python"), ErrorCode.NOT_INSTALLED, "gather doctor"),
+                (PermissionError("denied"), ErrorCode.EXEC_ERROR, "denied"),
+                (crash, ErrorCode.EXEC_ERROR, "Could not resolve host"),
+                (subprocess.CompletedProcess([], -9, stdout="", stderr=""), ErrorCode.EXEC_ERROR, "code -9"),
+                (subprocess.CompletedProcess([], 0, stdout='{"status": 200, "url"', stderr=""), ErrorCode.EXEC_ERROR, "code 0"),
+                ({**page, "status": 403}, ErrorCode.BLOCKED_ANTIBOT, "HTTP 403"),
+                ({**page, "status": 429}, ErrorCode.BLOCKED_ANTIBOT, "HTTP 429"),
+                ({**page, "status": 404}, ErrorCode.NOT_FOUND, "HTTP 404"),
+                ({**page, "status": 502}, ErrorCode.EXEC_ERROR, "HTTP 502"),
+                ({"text": "Just a moment... please wait while we check your browser."}, ErrorCode.BLOCKED_ANTIBOT, "challenge"),
+                ({"text": "请完成人机验证后再试，验证通过之后即可继续访问本站的全部内容，感谢您的理解与配合，如有问题请联系客服。"}, ErrorCode.BLOCKED_ANTIBOT, "challenge"),
+                ({"text": "403 Forbidden. You do not have permission to open this address."}, ErrorCode.BLOCKED_ANTIBOT, "challenge"),
+                ({"text": " \n"}, ErrorCode.EMPTY, "only 0 visible characters"),
+                ({"text": "", "error": "Not a web page or a text file (application/pdf)"}, ErrorCode.EMPTY, "application/pdf"),
+            ):
+                with self.subTest(fn=fn.__name__, answer=str(answer)[:60]):
+                    res = self._fetch(fn, answer)
+                    self.assertEqual((res.ok, res.content, res.error_code), (False, "", code))
+                    self.assertIn(words, res.error_message)
+        # The status decides, not the words: an article about HTTP 403 is an article.
+        self.assertTrue(self._fetch(scrapling_cli.fetch_http, {"text": "HTTP 403 Forbidden and 429 explained. " * 15}).ok)
 
     def test_missing_binary_returns_not_installed(self) -> None:
         runner_mock = mock.Mock()
@@ -249,112 +132,6 @@ class TestScraplingCliAdapter(unittest.TestCase):
             self.assertFalse(res.ok)
             self.assertEqual(res.error_code, ErrorCode.NOT_INSTALLED)
         runner_mock.assert_not_called()
-
-    def test_scrapling_fetched_200_url_with_403_429_forbidden_does_not_false_trigger_antibot(
-        self,
-    ) -> None:
-        def make_runner(returncode: int, stderr: str, body: str):
-            def _runner(cmd, **kwargs):
-                p = Path(cmd[4])
-                p.write_text(body, encoding="utf-8")
-                return subprocess.CompletedProcess(cmd, returncode, stdout="", stderr=stderr)
-
-            return _runner
-
-        # (a) Exit-0 Fetched (200) whose logged URL contains 403/429/forbidden/access-denied must succeed.
-        for bad_url in (
-            "https://example.com/posts/403-and-429-forbidden-guide",
-            "https://example.com/posts/access-denied-troubleshooting",
-        ):
-            with self.subTest(url=bad_url):
-                res_ok = scrapling_cli.fetch_http(
-                    bad_url,
-                    {},
-                    runner=make_runner(
-                        0,
-                        f"[2026-12-06] INFO: Fetched (200) <GET {bad_url}>",
-                        "# Guide\n\n" + "Detailed explanation of HTTP status codes. " * 12,
-                    ),
-                    which=lambda _: "/usr/local/bin/scrapling",
-                )
-                self.assertTrue(res_ok.ok, res_ok.error_message)
-                self.assertEqual(res_ok.error_code, ErrorCode.OK)
-
-        # (b) Exit-0 Fetched (403) / Fetched (429) must still trigger BLOCKED_ANTIBOT.
-        for status_code in (403, 429):
-            with self.subTest(status=status_code):
-                res_blocked = scrapling_cli.fetch_http(
-                    "https://example.com/ok",
-                    {},
-                    runner=make_runner(
-                        0,
-                        f"INFO: Fetched ({status_code}) <GET https://example.com/ok>",
-                        "Blocked page body",
-                    ),
-                    which=lambda _: "/usr/local/bin/scrapling",
-                )
-                self.assertFalse(res_blocked.ok)
-                self.assertEqual(res_blocked.error_code, ErrorCode.BLOCKED_ANTIBOT)
-
-        # (c) Exit-0 Fetched (200) with Cloudflare interstitial body must trigger BLOCKED_ANTIBOT.
-        res_cf = scrapling_cli.fetch_http(
-            "https://example.com/ok",
-            {},
-            runner=make_runner(
-                0,
-                "[2026-12-06] INFO: Fetched (200) <GET https://example.com/ok>",
-                "Just a moment... please wait while we check your browser.",
-            ),
-            which=lambda _: "/usr/local/bin/scrapling",
-        )
-        self.assertFalse(res_cf.ok)
-        self.assertEqual(res_cf.error_code, ErrorCode.BLOCKED_ANTIBOT)
-
-        # (d) Non-zero exit with 403 only in logged URL -> EXEC_ERROR; actual 403 outside URL -> BLOCKED_ANTIBOT.
-        res_nonzero_url = scrapling_cli.fetch_http(
-            "https://example.com/posts/403-guide",
-            {},
-            runner=make_runner(
-                1,
-                "ERROR: Connection reset <GET https://example.com/posts/403-guide>",
-                "",
-            ),
-            which=lambda _: "/usr/local/bin/scrapling",
-        )
-        self.assertFalse(res_nonzero_url.ok)
-        self.assertEqual(res_nonzero_url.error_code, ErrorCode.EXEC_ERROR)
-
-        # (e) Full Fetched (200) technical article discussing HTTP 403/429 must succeed.
-        long_doc = (
-            "# REST API Troubleshooting\n\n"
-            "When a token expires, servers return HTTP 403 Forbidden or HTTP Error 429 Too Many Requests "
-            "(status code: 403). " + ("Detailed remediation guidance. " * 15)
-        )
-        res_doc_200 = scrapling_cli.fetch_http(
-            "https://example.com/docs/errors",
-            {},
-            runner=make_runner(
-                0,
-                "[2026-12-09] INFO: Fetched (200) <GET https://example.com/docs/errors>",
-                long_doc,
-            ),
-            which=lambda _: "/usr/local/bin/scrapling",
-        )
-        self.assertTrue(res_doc_200.ok, res_doc_200.error_message)
-        self.assertEqual(res_doc_200.error_code, ErrorCode.OK)
-
-        res_nonzero_antibot = scrapling_cli.fetch_http(
-            "https://example.com/ok",
-            {},
-            runner=make_runner(
-                1,
-                "ERROR: 403 Forbidden <GET https://example.com/ok>",
-                "",
-            ),
-            which=lambda _: "/usr/local/bin/scrapling",
-        )
-        self.assertFalse(res_nonzero_antibot.ok)
-        self.assertEqual(res_nonzero_antibot.error_code, ErrorCode.BLOCKED_ANTIBOT)
 
 
 class TestFirecrawlCliAdapter(unittest.TestCase):

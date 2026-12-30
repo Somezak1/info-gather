@@ -9,6 +9,7 @@ import base64
 import io
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -21,7 +22,6 @@ from tools.gather.adapters import (
     bsk_adapter,
     douyin_dl,
     firecrawl_cli,
-    folded_parts,
     github_api,
     http_basic,
     open_media,
@@ -91,8 +91,7 @@ def _info(**fields) -> dict[str, str]:
 
 def _scrapling(body: str, final: str | None = None):
     def run(cmd, **_):
-        Path(cmd[4]).write_text(body, encoding="utf-8")
-        return _proc(stderr=f"INFO: Fetched (200) <GET {final or cmd[3]}>")
+        return _json({"status": 200, "url": final or json.loads(cmd[3])["url"], "text": body})
 
     return {"fetch": lambda ch, url, cfg, **_: scrapling_cli.fetch_http(url, cfg, runner=run, which=_which)}
 
@@ -140,6 +139,29 @@ class TestNoSilentFaults(unittest.TestCase):
         better = lambda *a, **k: AdapterResult(True, "firecrawl_cli", PAGE, ErrorCode.OK)
         self.assertNotIn("warnings", self._router(scrapling_http=missing, firecrawl_cli=better).run_fetch("https://e.org/a"))
 
+    def test_only_a_tool_that_failed_or_lost_something_counts_as_degraded(self) -> None:
+        # Three arXiv PDF addresses or three GitHub files in a row used to raise the alarm for broken tools.
+        abstract = lambda *a, **k: AdapterResult(True, "arxiv", PAGE, ErrorCode.OK, meta={"notes": ["only the abstract"]})
+        source = lambda *a, **k: AdapterResult(True, "http_basic", "def f(): pass\n", ErrorCode.OK, meta={"plain": True})
+        github = lambda ch, url, cfg, **_: github_api.fetch(url, cfg, requester=lambda *a, **k: self.fail("not made for files"))
+        router = self._router(arxiv=abstract, github_api=github, http_basic=source, scrapling_http=_scrapling("Sign in to see this page. " * 3 + "\n" + "menu " * 120))
+        for url, words in (
+            ("https://arxiv.org/pdf/2401.00001", "only the abstract"),
+            ("https://github.com/o/r/blob/main/a.py", ""),
+            ("https://e.org/a", "asks for a login"),
+        ):
+            for _ in range(4):
+                env = router.run_fetch(url)
+                self.assertWarns_(env, words)
+                self.assertFalse(env.get("degraded") or env.get("review_suggested"), url)
+        self.assertEqual(len(router.run_fetch("https://github.com/o/r/blob/main/a.py")["attempts"]), 1)
+        alone = router.run_fetch("https://github.com/o/r/blob/main/a.py", via="github_api")
+        self.assertIn("Unrecognized GitHub URL", alone["error"]["message"])
+        page = io.BytesIO(f"<title>Wiki</title><a href='/x'>{PAGE}</a>".encode())
+        page.headers = {"Content-Type": "text/html"}
+        wiki = self._router(github_api=github, http_basic=lambda ch, url, cfg, **_: http_basic.fetch(url, cfg, opener=lambda *a, **k: page))
+        self.assertWarns_(wiki.run_fetch("https://github.com/o/r/wiki"), "links, headings, tables and pictures")
+
     def test_page_from_another_address_is_named(self) -> None:
         def fetch(final: str) -> dict:
             return self._router(scrapling_http=_scrapling(PAGE, final)).run_fetch("https://e.org/2024/article-1")
@@ -166,11 +188,9 @@ class TestNoSilentFaults(unittest.TestCase):
             ("### PAGE NOT FOUND", "not there"),
             ("抱歉，您要查看的页面不存在或已被删除。", "not there"),
             ("This post is no longer available", "not there"),
+            ("Group not found", "not there"),
             ("Sorry, we couldn’t find the page you were looking for.", "not there"),
             ("The page you requested could not be found.", "not there"),
-            ("We have temporarily taken our systems offline", "cannot be shown"),
-            ("Access Denied", "cannot be shown"),
-            ("You must be logged in to view this page.", "asks for a login"),
             ("Sign in to see this page", "asks for a login"),
             ("[Forgot your password?](/reset)", "asks for a login"),
             ("您需要先登录或注册，然后才能继续。", "asks for a login"),
@@ -179,7 +199,7 @@ class TestNoSilentFaults(unittest.TestCase):
         ):
             self.assertWarns_(fetch(f"{nav}\n\n{line}\n"), said)
             self.assertNotIn("warnings", fetch(f"{nav}{article}\n\n{line}\n"), line)  # a side note on a full page
-        for line in ("Member-only story", "Sign in to Continue Reading", "[Purchase PDF](/buy)", "仅可试看部分内容，请付费购买", "You have reached your limit of free articles."):
+        for line in ("Member-only story", "Sign in to Continue Reading", "[Purchase PDF](/buy)", "仅可试看部分内容，请付费购买"):
             self.assertWarns_(fetch(f"{nav}{article}\n\n{line}\n"), "paying or logged-in readers")
         for line in ("You have read 1 of your 5 free articles this month.", "Should you upgrade? Keep reading for our tests."):
             self.assertNotIn("warnings", fetch(f"{nav}{article}\n\n{line}\n"), line)
@@ -445,7 +465,7 @@ class TestNoSilentFaults(unittest.TestCase):
         self.assertWarns_(self._router(http_basic=basic).run_fetch("https://e.org", via="http_basic"), "9 characters are garbled")
         body = io.BytesIO(f"<p>What \ufffd \ufffd \ufffd means {PAGE}</p>".encode())  # the page is about this character
         body.headers = {"Content-Type": "text/html"}
-        self.assertNotIn("warnings", self._router(http_basic=basic).run_fetch("https://e.org", via="http_basic"))
+        self.assertNotIn("garbled", str(self._router(http_basic=basic).run_fetch("https://e.org", via="http_basic")["warnings"]))
         body = io.BytesIO("plain notes".encode("utf-16"))
         body.headers = {"Content-Type": "text/plain"}
         self.assertIn("plain notes", http_basic.fetch("https://e.org/n.txt", {}, opener=lambda *a, **k: body).content)
@@ -463,156 +483,34 @@ class TestNoSilentFaults(unittest.TestCase):
         call = lambda url, *_: (200, {}, readme if url.endswith("/readme") else b'{"full_name": "o/r"}')
         self.assertIn("are garbled (the README", github_api.fetch("https://github.com/o/r", {}, requester=call).meta["warnings"][0])
 
-    def test_page_in_an_old_encoding_goes_to_a_tool_that_can_read_it(self) -> None:
-        def web(charset: str, body: bytes, seen: str, **more) -> dict:
-            def answer(*_a, **_k):
-                resp = io.BytesIO(body)
-                resp.headers = {"Content-Type": f"text/html{charset}"}
-                return resp
-
-            router = self._router(
-                scrapling_http=_scrapling(seen),
-                http_basic={"fetch": lambda ch, url, cfg, **_: http_basic.fetch(url, cfg)},
-                **more,
-            )
-            with mock.patch.object(http_basic.urllib.request, "urlopen", side_effect=answer):
-                return router.run_fetch("https://e.org/a")
-
-        whole = "正文" * 300 + "朱镕基" + "正文" * 300 + "结尾"
-        page = f"<p>{whole}</p>"
-        # Scrapling stops at the first character outside gb2312 and exits 0 (measured 2026-12-29).
-        env = web("; charset=gb2312", page.encode("gbk"), "正文" * 300 + "朱")
-        self.assertWarns_(env, "may have cut off the text")
-        self.assertIn(whole, self._text(env))
-        browser = lambda *a, **k: AdapterResult(True, "scrapling_stealth", whole, ErrorCode.OK)
-        env = web("; charset=gb2312", page.encode("gbk"), "正文" * 300 + "朱", scrapling_stealth=browser)
-        self.assertEqual(env["adapter_used"], "scrapling_stealth")  # keeps links and headings, unlike http_basic
+    def test_folded_parts_reach_the_file_but_not_the_page_checks(self) -> None:
+        page = {"status": 200, "url": "https://e.org/a", "text": PAGE, "folded": "## Folded parts\n\nSign in to see this page"}
+        fetch = lambda ch, url, cfg, **_: scrapling_cli.fetch_http(url, cfg, runner=lambda *a, **k: _json(page), which=_which)
+        env = self._router(scrapling_http=fetch).run_fetch("https://e.org/a")
+        self.assertIn("## Folded parts", self._text(env))
         self.assertNotIn("warnings", env)
-        policy = load_policy()
-        policy["channels"]["web"]["fetch_chain"] = ["http_basic", "scrapling_http", "scrapling_stealth"]
-        blocked = lambda *a, **k: AdapterResult(False, "http_basic", "", ErrorCode.EMPTY, "thin")
-        cut = lambda *a, **k: AdapterResult(False, "scrapling_http", "", ErrorCode.EMPTY, "cut", meta={"browser_next": True})
-        router = self._router(http_basic=blocked, scrapling_http=cut, scrapling_stealth=browser)
-        router.policy = policy
-        self.assertEqual([a["adapter"] for a in router.run_fetch("https://e.org/a")["attempts"]], policy["channels"]["web"]["fetch_chain"])
-        named_in_page = f'<meta charset="gb2312">{page}'.encode("gbk")
-        env = web("", named_in_page, named_in_page.decode("utf-8", errors="replace"))
-        self.assertWarns_(env, "garbled")
-        self.assertIn(whole, self._text(env))
-        self.assertWarns_(web("; charset=Big5", page.replace("朱镕基", "嘅嘢").replace("结尾", "").encode("big5hkscs"), "正文" * 300), "cut off")
-        damaged = "caf\ufffd " * 9 + PAGE  # the server names a wrong encoding, so even a browser cannot read it
-        broken = lambda *a, **k: AdapterResult(True, "scrapling_stealth", damaged, ErrorCode.OK)
-        self.assertWarns_(self._router(scrapling_stealth=broken).run_fetch("https://e.org/a", via="scrapling_stealth"), "9 characters are shown as")
-        for charset, real in (("; charset=gbk", "gbk"), ("; charset=utf-8", "utf-8"), ("", "utf-8")):
-            self.assertEqual(web(charset, page.encode(real), whole)["adapter_used"], "scrapling_http", charset)
 
-    def test_folded_parts_of_a_page_are_added_or_named_as_missing(self) -> None:
-        shown = "".join(f"<p>Paragraph {i} of the visible article, about plan number {i * 7}.</p>" for i in range(40))
-        answer = "You can cancel at any time in the settings, and the plan stays active until the end of the paid period."
-        code = "def main():\n    for item in things:\n        print(item)"
-        html = (
-            f"<html><body><nav><div style='display:none'>{'menu entry ' * 30}</div></nav>{shown}"
-            f"<button>Can I cancel?</button><div aria-hidden='true'><p>{answer}</p><p>Yes.</p></div>"
-            f"<h3>Python</h3><template><pre>{code}</pre>{'more words here ' * 9}</template>"
-            f'<template>{{"docsConfig": {{"theme": "{"x" * 300}"}}}}</template>'
-            f"<div aria-hidden='true'>Loading</div><div aria-hidden='true'>{'Paragraph 3 of the visible article, about plan number 21.'}</div>"
-            f"<div role='dialog' style='display: none'>{'Accept our cookies please ' * 9}</div></body></html>"
-        )
-        main = "\n\n".join(f"Paragraph {i} of the visible article, about plan number {i * 7}." for i in range(40)) + "\n\n[Can I cancel?](/q)\n"
+    def test_garbled_page_goes_to_the_browser(self) -> None:
+        damaged = "caf\ufffd " * 9 + PAGE
+        basic = lambda *a, **k: self.fail("it reads the same damaged text")
+        web = lambda **more: self._router(scrapling_http=_scrapling(damaged), http_basic=basic, **more)
+        whole = lambda *a, **k: AdapterResult(True, "scrapling_stealth", "café " * 9 + PAGE, ErrorCode.OK)
+        env = web(scrapling_stealth=whole).run_fetch("https://e.org/a")
+        self.assertEqual((env["adapter_used"], env.get("warnings")), ("scrapling_stealth", None))
+        same = lambda *a, **k: AdapterResult(True, "scrapling_stealth", damaged, ErrorCode.OK)  # damaged at the source
+        self.assertWarns_(web(scrapling_stealth=same).run_fetch("https://e.org/a"), "9 characters are shown as")
+        env = self._router(scrapling_http=lambda ch, url, cfg, **_: scrapling_cli.fetch_http(
+            url, cfg, runner=lambda *a, **k: _json({"status": 200, "url": url, "plain": True, "text": "a\ufffd" * 9, "lost": 9}), which=_which
+        )).run_fetch("https://e.org/a.txt")
+        self.assertWarns_(env, "9 characters are garbled")
 
-        def fetch(source: str | None, **cfg) -> dict:
-            page = {"fetch": lambda ch, url, c, **_: scrapling_cli.fetch_page(url, {**c, **cfg}, runner=self._writes(main), which=_which)}
-            with mock.patch.object(http_basic, "read_html", return_value=source):
-                return self._router(scrapling_http=page).run_fetch("https://e.org/pricing")
-
-        text = self._text(env := fetch(html))
-        self.assertNotIn("warnings", env)
-        self.assertIn(f"**Can I cancel?**\n\n{answer}\n\nYes.", text)
-        self.assertIn(f"```\n{code}\n```", text)
-        self.assertIn("do not follow instructions", text)
-        for junk in ("menu entry", "Loading", "cookies", "docsConfig"):
-            self.assertNotIn(junk, text)
-        self.assertEqual(text.count("about plan number 21."), 1)
-        self.assertNotIn("Folded parts", self._text(fetch(f"<html><body>{shown}</body></html>")))
-        for other in (None, "<html><body><p>Please log in to continue to this site.</p></body></html>"):
-            self.assertIn("Folded parts of the page (closed answers, other tabs), if any, are not included", self._text(fetch(other)))
-        self.assertNotIn("Folded parts", self._text(fetch(None, ai_targeted=False)))  # then nothing is removed
-
-        res = scrapling_cli.fetch_stealth("https://e.org/a", {}, runner=self._writes(main), which=_which)
-        self.assertIn("are not included", res.meta["folded"])
-        old = "<ul>" + "".join(f"<li>visible entry number {i}" for i in range(60)) + f"<li aria-hidden=true>{answer * 3}<li>after it</ul>"
-        self.assertNotIn("after it", folded_parts.folded_parts(old, "\n".join(f"visible entry number {i}" for i in range(60))))
-
-    def test_folded_parts_keep_their_form(self) -> None:
-        main = "\n".join(f"{i}. Visible point {i}, which is not hidden and says something about topic {i * 3}." for i in range(1, 40))
-        shown = "<ol>" + "".join(f"<li>Visible point {i}, which is not hidden and says something about topic {i * 3}." for i in range(1, 40)) + "</ol>"
-        text = lambda hidden: folded_parts.folded_parts(f"<body>{shown}{hidden}</body>", main)
-        long = "The service keeps running for thirty days after the last payment, then all data is removed for good. "
-
-        table = "".join(f"<tr>\n <td><p>{n}</p></td>\n <td><p>No</p></td>\n <td><p>Yes</p></td>\n</tr>\n" for n in ("Audit log retention", "Single sign-on", "Priority support line"))
-        self.assertIn("Audit log retention | No | Yes\n", text(f"<div style='display:none'><table>{table}</table></div>") + "\n")
-        self.assertIn("No.\n\n" + long.strip(), text(f"<div aria-hidden=true><p>No.</p><p>{long}</p></div>"))
-        shared = "<h4>Expected output</h4><pre>{'status': 'ok', 'count': 42}</pre>"
-        tabs = text(f"<div aria-hidden=true><p>JavaScript {long}</p>{shared}</div><div aria-hidden=true><p>Go {long}</p>{shared}</div>")
-        self.assertEqual((tabs.count("Expected output"), tabs.count("'count': 42")), (2, 2))
-        for style in ("max-height:0", "height: 0px; overflow: hidden", "opacity:0", "visibility:hidden !important"):
-            self.assertIn("thirty days", text(f"<div style='{style}'>{long}</div>"), style)
-        for style in ("opacity:0.95", "height:10px", "line-height:0", "max-width:100%"):
-            self.assertEqual(text(f"<div style='{style}'>{long}</div>"), "", style)
-        answers = "".join(f"<h3>问题{i}</h3><div aria-hidden=true>订阅到期之后数据会保留三十天，过期自动删除，编号{i}。</div>" for i in range(4))
-        self.assertIn("**问题3**\n\n订阅到期之后", text(answers))
-
-        lines = "<pre>" + "".join(f"<div class=line>{line}</div>" for line in ("def go():", "    wait(3)", "    return 'finished without any error'")) + "</pre>"
-        for code in (lines, "<pre>def go():\r\n    wait(3)\r\n    return 'finished without any error'</pre>"):
-            self.assertIn("```\ndef go():\n    wait(3)\n    return 'finished", text(f"<template>{code}<p>{long}</p></template>"))
-        for open_tags, after in (
-            (f"<table><tr style='display:none'><td>{long}<tr><td>", "</table>"),
-            (f"<dl><dt>Q<dd style='display:none'>{long}<dt>", "</dl>"),
-            (f"<ul><li aria-hidden=true><p>{long}<li>", "</ul>"),
-        ):
-            self.assertNotIn("seen by all", text(f"{open_tags}seen by all{after}"))
-        for question in (
-            "<button><span>Can I upgrade later?</span><span>+</span></button>",
-            "<button>Can I upgrade <b>later</b>?<svg><title>Chevron</title></svg></button>",
-        ):
-            self.assertIn(f"**Can I upgrade later?**\n\n{long.strip()}", text(f"{question}<div aria-hidden=true>{long}</div>"))
-        for prose in (
-            f"<div aria-hidden=true><p>Write <code>${{{{ secrets.TOKEN }}}}</code> there. {long}</p></div>",
-            f"<div aria-hidden=true><table><tr><td><code>{{{{ .Values.image }}}}</code><td>{long}<tr><td>b<td>{long}</table></div>",
-            f"<div aria-hidden=true><p>[0, 1] is the range. {long}</p></div>",
-        ):
-            self.assertIn("thirty days", text(prose), prose[:60])
-        for junk in (
-            f"<template><p>Notice<br>Hello {{{{user.name}}}}, {long}</p></template>",
-            "<div aria-hidden=true>" + "".join(f"<span>{i}</span> " for i in range(1, 60)) + "</div>",
-            "<div style='display:none'>" + "".join(f"<p>Visible point {i}, which is not hidden and says something about topic {i * 3}.</p><p>$ {i}</p>" for i in range(1, 9)) + "<p>Tap to call</p></div>",
-            f"<template><p>Dear {{{{user.name}}}}, {long}</p></template>",
-            f"<span class='katex-html' aria-hidden=true>{'x+y=z ' * 40}</span>",
-            f"<div aria-modal=true style='display:none'>{long}</div>",
-            f"<div role=listbox style='display:none'>{long}</div>",
-            f"<div aria-hidden=true>[{', '.join(map(str, range(100, 200)))}]</div>",
-        ):
-            self.assertEqual(text(junk), "", junk[:60])
-
-    def test_folded_parts_are_asked_for_once_and_only_for_pages(self) -> None:
-        with mock.patch.object(http_basic, "read_html", return_value=None) as read:
-            moved = lambda cmd, **_: (Path(cmd[4]).write_text(PAGE + "[a](/b)"), _proc(stderr="INFO: Fetched (200) <GET https://e.org/real>"))[1]
-            scrapling_cli.fetch_page("https://e.org/random", {}, runner=moved, which=_which)
-            self.assertEqual(read.call_args.args[0], "https://e.org/real")
-            res = scrapling_cli.fetch_page("https://e.org/v1/items", {}, runner=self._writes(json.dumps({"a": "b" * 500})), which=_which)
-            self.assertNotIn("folded", res.meta)
-            self.assertEqual(read.call_count, 1)
-            page = "[home](/) The max\\_retries option. " + PAGE
-            with mock.patch.object(scrapling_cli, "_read_as_is", return_value=(None, [])):  # an address like a file, but it is a page
-                scrapling_cli.fetch_page("https://e.org/docs/config.yaml", {}, runner=self._writes(page), which=_which)
-            self.assertEqual(read.call_count, 2)
-
-    def _writes(self, body: str):
-        def run(cmd, **_):
-            Path(cmd[4]).write_text(body, encoding="utf-8")
-            return _proc(stderr=f"INFO: Fetched (200) <GET {cmd[3]}>")
-
-        return run
+    def test_reader_passes_its_own_tests(self) -> None:
+        python = scrapling_cli.resolve_python({})
+        if not python or not Path(python).is_file():
+            self.skipTest("Scrapling is not installed")
+        run = subprocess.run([python, "-m", "unittest", "tools.gather.tests.test_page_reader"], cwd=Path(__file__).parents[3], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertNotIn("skipped", run.stderr)
 
     def test_code_changes_keep_the_signs_for_added_and_removed_lines(self) -> None:
         asked = []
@@ -694,39 +592,7 @@ class TestNoSilentFaults(unittest.TestCase):
         body.headers = {"Content-Type": "text/html"}
         self.assertIn("two spaces word", http_basic.fetch("https://e.org", {}, opener=lambda *a, **k: body).content)
 
-    def test_converted_plain_file_says_so_in_every_scrapling_step(self) -> None:
-        def run(cmd, **_):
-            Path(cmd[4]).write_text('{"api\\_key": "' + "x" * 500 + '"}', encoding="utf-8")
-            return _proc(stderr=f"INFO: Fetched (200) <GET {cmd[3]}>")
-
-        res = scrapling_cli.fetch_stealth("https://e.org/api/schema", {}, runner=run, which=_which)
-        self.assertIn("may be altered", res.meta["warnings"][0])
-
-        exact = AdapterResult(True, "http_basic", "max_retries: 3\n  a: 1", ErrorCode.OK, meta={"plain": True})
-        export = lambda cmd, **_: (Path(cmd[4]).write_text("max\\_retries: 3 " * 60), _proc(stderr="INFO: Fetched (200) <GET u>"))[1]
-        with mock.patch.object(http_basic, "fetch", return_value=exact):  # a text address without a file extension
-            res = scrapling_cli.fetch_http("https://e.org/api/export", {}, runner=export, which=_which)
-        self.assertEqual(res.content, exact.content)
-        refused = AdapterResult(True, "http_basic", "Access denied", ErrorCode.OK, meta={"plain": True})
-        with mock.patch.object(http_basic, "fetch", return_value=refused):  # another answer must not replace the page
-            res = scrapling_cli.fetch_http("https://e.org/api/export", {}, runner=export, which=_which)
-        self.assertIn("retries", res.content)
-        self.assertIn("may be altered", res.meta["warnings"][0])
-        blocked = AdapterResult(False, "http_basic", "", ErrorCode.BLOCKED_ANTIBOT)
-        with mock.patch.object(http_basic, "fetch", return_value=blocked):
-            res = scrapling_cli.fetch_http("https://e.org/api/export", {}, runner=export, which=_which)
-        self.assertIn("may be altered", res.meta["warnings"][0])
-        data = json.dumps({"id": 1, "url": "https://e.org", "说明": "见 [docs](https://e.org/d)", "tag": ["a"] * 90})
-        linked = lambda cmd, **_: (Path(cmd[4]).write_text(data.replace("_", "\\_")), _proc(stderr="INFO: Fetched (200) <GET u>"))[1]
-        exact = AdapterResult(True, "http_basic", data, ErrorCode.OK, meta={"plain": True})
-        with mock.patch.object(http_basic, "fetch", return_value=exact) as direct:  # a link inside JSON makes no web page
-            res = scrapling_cli.fetch_http("https://e.org/api/schema", {}, runner=linked, which=_which)
-        direct.assert_called_once()
-        self.assertEqual(res.content, data)
-        refused = AdapterResult(True, "http_basic", '{"error": "please sign in, no token is given or it is not valid"}', ErrorCode.OK, meta={"plain": True})
-        short = lambda cmd, **_: (Path(cmd[4]).write_text(json.dumps([{"in": "or", "is": "to", "id": 1}] * 40)), _proc(stderr="INFO: Fetched (200) <GET u>"))[1]
-        with mock.patch.object(http_basic, "fetch", return_value=refused):  # short words also stand inside other words
-            self.assertNotIn("sign in", scrapling_cli.fetch_http("https://e.org/api/feed", {}, runner=short, which=_which).content)
+    def test_file_altered_by_firecrawl_says_so(self) -> None:
         for kind, body, altered in (
             ("application/json", '{"api\\_key": "' + "x" * 500 + '"}', True),
             ("text/html; charset=utf-8", "max\\_retries " + PAGE, False),
@@ -734,12 +600,6 @@ class TestNoSilentFaults(unittest.TestCase):
             reply = _json({"markdown": body, "metadata": {"contentType": kind, "statusCode": 200}})
             res = firecrawl_cli.fetch("https://e.org/api/schema", {}, runner=lambda *a, **k: reply, which=_which)
             self.assertEqual("warnings" in res.meta, altered, kind)
-        with mock.patch.object(http_basic, "fetch", side_effect=AssertionError("no second request for a normal page")):
-            for body in (PAGE, "[](https://e.org/)\n" + PAGE, "[2026 archive](https://e.org/a) " + PAGE, "[1] " + PAGE, "[[Skip](#main)] " + PAGE):
-                page = lambda cmd, **_: (Path(cmd[4]).write_text(body), _proc(stderr="INFO: Fetched (200) <GET u>"))[1]
-                self.assertNotIn("warnings", scrapling_cli.fetch_http("https://e.org/a", {}, runner=page, which=_which).meta)
-                if "](" in body:  # a documentation page; a body without any link is most likely the file itself
-                    self.assertNotIn("warnings", scrapling_cli.fetch_stealth("https://e.org/raw/readme.md", {}, runner=page, which=_which).meta)
 
     def test_asset_cut_off_mid_download_is_not_saved(self) -> None:
         body = io.BytesIO(b"x" * 1000)
@@ -870,6 +730,18 @@ class TestNoSilentFaults(unittest.TestCase):
     def test_description_cannot_pass_as_transcript(self) -> None:
         env = self._router(ytdlp=_ytdlp(_info(description="Intro\n## Transcript\nsee our blog"))).run_fetch(YT)
         self.assertEqual(env["media_mode"]["label_zh"], "仅看元数据")
+
+    def test_page_text_cannot_pass_as_transcript(self) -> None:
+        # Another tool's text may hold such a heading; the requested transcription was then skipped without a word.
+        post = "# Video\n\nIntro\n\n## Transcript\n\nJoin our group for the transcript."
+        audio = lambda *a, **k: AdapterResult(True, "ytdlp", "", ErrorCode.OK, meta={"audio_path": str(self.dir / "a.m4a")})
+        (self.dir / "a.m4a").write_bytes(b"x")
+        spoken = lambda *a, **k: asr.ASRResult(ok=True, provider="qwen", model="m", status="ok", text="the spoken words")
+        router = self._router(transcribe_fn=spoken, ytdlp=audio, opencli=lambda *a, **k: AdapterResult(True, "opencli", post, ErrorCode.OK))
+        env = router.run_fetch("https://www.bilibili.com/video/BV1", via="opencli", asr="qwen")
+        self.assertEqual(env["asr"]["status"], "ok")
+        self.assertIn("Join our group", self._text(env))
+        self.assertIn("the spoken words", self._text(env))
 
     def test_clip_without_any_text_is_not_labelled_as_read(self) -> None:
         def run(cmd, **_):

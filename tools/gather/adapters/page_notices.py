@@ -22,55 +22,42 @@ _ITEM_NUMBER_RE = re.compile(r"(?<!\d)(?!(?:19|20)\d{6}(?!\d))\d{6,}")  # the nu
 _CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
 _THING = (
     r"(?:pages?|posts?|contents?|articles?|links?|tweets?|stor(?:y|ies)|videos?|threads?|documents?|files?|accounts?"
-    r"|items?|products?|listings?|events?|profiles?|channels?|jobs?|questions?)"
+    r"|items?|products?|listings?|events?|profiles?|channels?|jobs?|questions?|groups?)"
 )
 _THIS = rf"^\W*(?:(?:oops|sorry|we.re sorry|uh.oh|hmm)\W+(?:but )?)?(?:(?:this|the|that|your) )?(?:requested )?{_THING}\b"
 _THING_ZH = r"(?:页面|网页|内容|文章|微博|帖子|贴子|帖文|视频|笔记|链接|主页|问题|回答|文档|文件|商品|账号|帐号|post)"
 _READ_ZH = r"(?:查看|阅读|浏览|继续|访问|解锁)"
-_NOT_COMMENTS = r"(?!.{0,8}(?:评论|回复|弹幕|回答))"
 _JOIN = r"\b(?:subscribe|sign ?(?:in|up)|log ?in|register|purchase|access options|create an? .{0,12}account)\b"
 
-# (what to tell the reader, stub pages only, pattern)
+# (what to tell the reader, stub pages only, pattern). Add a wording only for a real page that got through:
+# most of those once added on suspicion never matched any of 380 saved pages and were removed.
 _NOTICES: tuple[tuple[str, bool, re.Pattern[str]], ...] = tuple(
     (label, stub_only, re.compile(pattern, re.IGNORECASE))
     for label, stub_only, pattern in (
         (
             "The page itself says the content is not there",
             True,
-            r"^\W*(?:error 404|404 error|(?:error\W*)?404\W+(?:page )?not found)\W*$"
-            rf"|{_THIS}.{{0,40}}?(?:\bnot|n['’]t|\bno longer) (?:currently )?(?:be )?(?:found|exist|available|here)\b(?! (?:for|in|on|with|until)\b)"
-            rf"|{_THIS}.{{0,40}}? (?:(?:has|have|was|were) (?:been )?(?:removed|deleted|taken down)\b(?! (?:in|since)\b)|may (?:be broken|have been removed)\b)"
+            rf"{_THIS}.{{0,40}}?(?:\bnot|n['’]t|\bno longer) (?:currently )?(?:be )?(?:found|exist|available|here)\b(?! (?:for|in|on|with|until)\b)"
             rf"|\bwe (?:can ?not|can['’]t|couldn['’]t|could not|are unable to|were unable to) find (?:the|that|this|your) (?:requested )?{_THING}\b"
-            r"|\bnothing (?:was |to be )?found (?:here|at this)\b"
             rf"|{_THING_ZH}.{{0,14}}(?:不存在|不见了|找不到|无法(?:访问|显示|查看|使用)|已(?:经)?(?:被)?.{{0,6}}(?:删除|移除|失效|过期|下架|下线))"
             rf"|(?:无法找到|找不到|无法观看|无法访问|无法查看).{{0,6}}{_THING_ZH}",
-        ),
-        (
-            "The page itself says it cannot be shown now or here",
-            True,
-            r"^\W*access denied\W*$|\b(?:down for|under) (?:scheduled |planned )?maintenance\b|\btaken our (?:systems|site) offline"
-            r"|\b(?:site|website|service|server|system|we)\b.{0,30}\b(?:temporarily|currently) (?:offline|unavailable|down)\b"
-            r"|\bnot available in your (?:region|country|location)|系统维护|(?:所在|当前)(?:的)?(?:地区|国家).{0,8}(?:不可用|无法|暂不)",
         ),
         (
             "The page asks for a login, so the content may be missing",
             True,
             r"\b(?:sign|log) ?(?:in|up) to (?:see|view|read|access|continue)\b"
-            r"|\byou (?:need|must|have) (?:to )?(?:be )?(?:sign|log)(?:ged|ed)? ?in(?: to (?:see|view|read|access|continue)\b|\W*$)"
-            r"|\byou need (?:access|permission)\b|^\W*log ?in required\b|\bforgot (?:your )?password\b|忘记(?:了)?(?:密码|邮箱|账[户号]|帐[户号])"
-            rf"|^\W*请先登[录陆]\W*$|(?:需要|请)先?登[录陆](?:或注册)?.{{0,8}}(?:才能|{_READ_ZH})|(?:登[录陆]|注册)(?:后|以)(?:即可|可|才能)?{_READ_ZH}{_NOT_COMMENTS}",
+            r"|\bforgot (?:your )?password\b|忘记(?:了)?(?:密码|邮箱|账[户号]|帐[户号])"
+            rf"|(?:需要|请)先?登[录陆](?:或注册)?.{{0,8}}(?:才能|{_READ_ZH})"
+            rf"|(?:登[录陆]|注册)(?:后|以)(?:即可|可|才能)?{_READ_ZH}(?!.{{0,8}}(?:评论|回复|弹幕|回答))",
         ),
         (
             "The page keeps part of its content for paying or logged-in readers, so the text may stop early",
             False,
-            r"^\W*member-only story\W*$|^\W*this is a preview\b|^\W*preview of subscription content"
-            rf"|{_JOIN}.{{0,40}}\b(?:continue|keep) reading\b|\bto continue reading\b.{{0,20}}{_JOIN}"
+            r"^\W*member-only story\W*$|^\W*this is a preview\b"
+            rf"|{_JOIN}.{{0,40}}\b(?:continue|keep) reading\b"
             rf"|{_JOIN}.{{0,20}} to (?:unlock|read (?:the (?:full|rest|entire|whole)|this)) .{{0,20}}\b(?:article|story|post)\b"
-            r"|\byou(?:['’]ve| have) (?:reached .{0,20}\blimit|(?:read|used) (?:all|your last))\b.{0,30}\bfree (?:articles?|stories|story)\b"
-            r"|\b(?:post|article|content|story) is (?:for|only (?:for|available to)|reserved for|exclusive to) .{0,25}(?:subscribers|members)"
             r"|^\W*(?:purchase pdf|buy this article|get full[- ]text access)\b"
-            r"|仅可?试[看读]|试[看读](?:已)?结束|剩余.{0,8}(?:付费|订阅|解锁|会员)|(?:本文|以下)为付费(?:内容|文章)|仅限?会员可[见看读]"
-            rf"|(?:付费|订阅|购买|开通|会员|解锁|登录|关注).{{0,16}}(?:阅读|查看|解锁)(?:本文)?(?:全文|全部|完整|剩余){_NOT_COMMENTS}",
+            r"|仅可?试[看读]",
         ),
     )
 )

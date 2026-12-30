@@ -653,7 +653,7 @@ def fetch(
                 used_lang = _extract_sub_lang(sub_file)
                 break
 
-        meta: dict[str, Any] = {"url": info.get("webpage_url") or url, "channel": channel}
+        meta: dict[str, Any] = {"url": info.get("webpage_url") or url, "channel": channel, "subtitles": bool(transcript)}
         if isinstance(info.get("duration"), (int, float)):
             meta["duration_s"] = float(info["duration"])
         if not transcript and "only available when logged in" in combined_output:
@@ -676,7 +676,7 @@ def fetch(
         if part and not re.search(r"[?&]p=\d", url):
             part_note = f"This is only part {part[1]} of a multi-part video; fetch the other parts with ?p=N"
             notes.append(part_note)
-            meta.setdefault("warnings", []).append(part_note)
+            meta["notes"] = [part_note]
         audio_path: str | None = None
         if video:
             raw_videos = sorted(

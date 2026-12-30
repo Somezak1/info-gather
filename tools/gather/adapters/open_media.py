@@ -576,7 +576,7 @@ def search_pexels(
                 }
             )
     if media_type == "all":
-        cap_note = {"warnings": [*cap_note.get("warnings", []), "Pexels was searched for photos only; use --media-type video for footage"]}
+        cap_note = {"notes": [*cap_note.get("notes", []), "Pexels was searched for photos only; use --media-type video for footage"]}
     if not items:
         return AdapterResult(
             ok=False,

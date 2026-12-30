@@ -124,7 +124,7 @@ class TestDefaultRegistry(unittest.TestCase):
             m_gh_s = _p("tools.gather.adapters.github_api.search", "github_api")
             m_yt_f = _p("tools.gather.adapters.ytdlp_adapter.fetch", "ytdlp")
             m_yt_s = _p("tools.gather.adapters.ytdlp_adapter.search", "ytdlp")
-            m_sc_h = _p("tools.gather.adapters.scrapling_cli.fetch_page", "scrapling_http")
+            m_sc_h = _p("tools.gather.adapters.scrapling_cli.fetch_http", "scrapling_http")
             m_sc_s = _p("tools.gather.adapters.scrapling_cli.fetch_stealth", "scrapling_stealth")
             m_fc_f = _p("tools.gather.adapters.firecrawl_cli.fetch", "firecrawl_cli")
             m_fc_s = _p("tools.gather.adapters.firecrawl_cli.search", "firecrawl_cli")
