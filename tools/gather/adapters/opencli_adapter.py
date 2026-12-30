@@ -15,6 +15,7 @@ from tools.gather.adapters.base import (
     AdapterResult,
     DEFAULT_TERMINATE_GRACE_SEC,
     ErrorCode,
+    clamp_limit,
     run_with_graceful_timeout as _run_with_graceful_timeout,
 )
 
@@ -113,6 +114,7 @@ _LEFT_OUT = {
     "article": "Code blocks, embedded posts and link addresses, if any, are not included; `--via bsk` shows them.",
     "comments": "Replies under a comment are not included.",
 }
+_BILIBILI_PAGE = 20  # the search reads one page and passes over a higher limit in silence
 _BARE_LINK_RE = re.compile(r"https://t\.co/\w+")
 _DOUYIN_AWEME_ID_RE = re.compile(r"(?m)^\s*-\s*aweme_id:\s*(\d{16,20})\s*$")
 _STATUS_MSG_KEYS = frozenset({"msg", "message", "status_msg", "err_msg", "reason"})
@@ -866,13 +868,14 @@ def search(
 ) -> AdapterResult:
     """Search a channel via `opencli <site> search <query> --limit <n>`."""
     del opts
-    count = max(1, int(limit))
+    site = CHANNEL_TO_SITE.get(channel.strip().lower())
+    count, cap_note = clamp_limit(limit, _BILIBILI_PAGE) if site == "bilibili" else (max(1, int(limit)), {})
     args = [query, "--limit", str(count)]
-    if CHANNEL_TO_SITE.get(channel.strip().lower()) == "xiaohongshu":
+    if site == "xiaohongshu":
         # The search always starts on the home page, and OpenCLI does not reload a shared tab that already shows it:
         # a page that once loaded incompletely would fail every later search. A fresh tab costs no extra time.
         args += ["--site-session", "ephemeral"]
-    return run_command(
+    res = run_command(
         channel,
         "search",
         args,
@@ -880,3 +883,6 @@ def search(
         runner=runner,
         which=which,
     )
+    if cap_note:
+        res.meta["warnings"] = [*res.meta.get("warnings", []), *cap_note["warnings"]]
+    return res

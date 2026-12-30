@@ -89,6 +89,9 @@ _LINK_RE = re.compile(r"\[([^\]]*)\]" + _TARGET)
 _SNAPSHOT_RE = re.compile(r'\s*(?:@\w+ )?\w+ "((?:[^"\\]|\\.)*)"')  # the browser step writes: @e1 link "Home"
 
 
+_DIFF_PAGE_RE = re.compile(r"//(?:www\.)?github\.com/[^/]+/[^/]+/(?:pull/\d+/(?:files|changes|commits/\w)|commit/|compare/.)", re.IGNORECASE)
+
+
 def page_notices(markdown: str, adapter: str, requested: str = "", final: str = "") -> list[str]:
     """Return one warning for each kind of notice, quoting the page."""
     size = visible_len(markdown)
@@ -122,6 +125,8 @@ def page_notices(markdown: str, adapter: str, requested: str = "", final: str = 
         notes.append(f"Only {size} characters of text came back; check that they are the content you asked for")
     if abstract and not sections and _PAPER_RE.search(markdown):
         notes.append("The page has the abstract of a paper but none of the usual sections; the full text is elsewhere (PDF) or not free")
+    if _DIFF_PAGE_RE.search(final or requested):  # the plain diff does not come here
+        notes.append("The signs for added and removed lines are lost: old and new code stand side by side unmarked")
     host = urlparse(requested).hostname or ""
     if adapter != "bsk" and f".{host}".endswith(".reddit.com") and "/comments/" in requested:
         notes.append("Reddit sends the comments separately: this file has the post without them")

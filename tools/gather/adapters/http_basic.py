@@ -63,8 +63,19 @@ PLAIN_FILE_RE = re.compile(
     r"|c|h|cc|cpp|hpp|rs|go|rb|r|jl|lua|tex|bib|diff|patch)$",
     re.IGNORECASE,
 )
-# GitHub's code view loses every line's indentation; the raw file is exact.
-_GITHUB_BLOB_RE = re.compile(r"^https?://(?:www\.)?github\.com/([^/]+/[^/]+)/blob/")
+# GitHub's code view loses every line's indentation and its diff view the signs for added and removed lines;
+# the plain versions are exact.
+_GITHUB_PLAIN = tuple(
+    (re.compile(r"^https?://(?:www\.)?github\.com/([^/]+/[^/]+)/" + path), plain)
+    for path, plain in (
+        (r"blob/", r"https://raw.githubusercontent.com/\1/"),
+        (r"pull/(\d+)/(?:files|changes)/?(?:[?#].*)?$", r"https://github.com/\1/pull/\2.diff"),
+        (r"(?:pull/\d+/(?:commits|changes)|commit)/([0-9a-f]{7,40})/?(?:[?#].*)?$", r"https://github.com/\1/commit/\2.patch"),
+        (r"compare/([^?#]+?)(?<!\.diff)(?<!\.patch)/?(?:[?#].*)?$", r"https://github.com/\1/compare/\2.diff"),
+    )
+)
+_PULL_DIFF_RE = re.compile(r"https://github\.com/[^/]+/[^/]+/pull/\d+\.diff")
+_DIFF_NOTE = "> The plain diff; code review comments, if any, are not included.\n\n"
 _DEFAULT_USER_AGENT = "Mozilla/5.0 (compatible; gather/1.0)"
 _MIN_HTML_CHARS = 400
 _CODE_SPACE = "\ue000"  # stands for a space inside code until the whitespace clean-up is done
@@ -156,6 +167,19 @@ def _has_antibot_marker(text: str) -> bool:
     return any(marker in lowered for marker in INTERSTITIAL_MARKERS)
 
 
+def read_html(url: str, cfg: dict[str, Any]) -> str | None:
+    """Return the source of a web page, or None when a plain request does not get it."""
+    req = urllib.request.Request(
+        url, headers={"User-Agent": str(cfg.get("user_agent", _DEFAULT_USER_AGENT)), "Accept": "text/html,application/xhtml+xml"}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=min(15, int(cfg.get("timeout_sec") or 15))) as resp:
+            content_type = str(resp.headers.get("Content-Type") or "text/html")
+            return decode_text(resp.read(), content_type)[0] if "html" in content_type.lower() else None
+    except Exception:
+        return None
+
+
 def outside_its_charset(url: str, cfg: dict[str, Any]) -> bool:
     """True when a page holds characters that the charset in its header lacks; strict parsers stop reading there."""
     req = urllib.request.Request(url, headers={"User-Agent": str(cfg.get("user_agent", _DEFAULT_USER_AGENT))})
@@ -216,7 +240,9 @@ def fetch(
 
     timeout_sec = int(cfg.get("timeout_sec", 20))
     user_agent = str(cfg.get("user_agent", _DEFAULT_USER_AGENT))
-    raw_url = _GITHUB_BLOB_RE.sub(r"https://raw.githubusercontent.com/\1/", url)
+    raw_url = url
+    for page, plain in _GITHUB_PLAIN:
+        raw_url = page.sub(plain, raw_url, count=1)
     req = urllib.request.Request(
         raw_url,
         headers={
@@ -303,7 +329,9 @@ def fetch(
     garbled = {"warnings": garbled_note(lost, "page")} if garbled_note(lost, "page") else {}
     if is_plain_file(content_type, url):
         body = raw_text.strip()
-        if raw_url != url and re.fullmatch(r"\S*(?:/\S+|\.[A-Za-z]\w*)", raw_text[:300]):  # GitHub serves a link as its bare target path
+        if body and _PULL_DIFF_RE.fullmatch(raw_url):
+            body = _DIFF_NOTE + body
+        elif raw_url != url and re.fullmatch(r"\S*(?:/\S+|\.[A-Za-z]\w*)", raw_text[:300]):  # GitHub serves a link as its bare target path
             body = f"> Probably a symbolic link; this is the path it points to, not the file's content.\n\n{body}"
         if not body:
             return AdapterResult(

@@ -207,6 +207,9 @@ def _render_arxiv_paper(paper: dict[str, Any]) -> str:
     return "\n".join(lines).strip()
 
 
+_ABSTRACT_ONLY = "The address is that of the full text, but this is only the abstract; the file names the command for the full text"
+
+
 def fetch_arxiv(
     url: str,
     cfg: dict[str, Any],
@@ -261,7 +264,12 @@ def fetch_arxiv(
         content=_render_arxiv_paper(papers[0]),
         error_code=ErrorCode.OK,
         duration_ms=_elapsed_ms(started_at),
-        meta={"url": papers[0]["abs_url"], "arxiv_id": papers[0]["id"], "pdf_url": papers[0]["pdf_url"]},
+        meta={
+            "url": papers[0]["abs_url"],
+            "arxiv_id": papers[0]["id"],
+            "pdf_url": papers[0]["pdf_url"],
+            **({"warnings": [_ABSTRACT_ONLY]} if re.search(r"/(?:pdf|html)/", url) else {}),
+        },
     )
 
 
@@ -438,6 +446,7 @@ def _extract_openalex_fields(work: dict[str, Any]) -> dict[str, Any]:
         "url": landing,
         "doi": doi,
         "abstract": abstract,
+        "retracted": work.get("is_retracted") is True,
     }
 
 
@@ -529,7 +538,12 @@ def fetch_openalex(
         content="\n".join(lines).strip(),
         error_code=ErrorCode.OK,
         duration_ms=_elapsed_ms(started_at),
-        meta={"url": f["url"], "openalex_id": f["id"], "license": f["license"]},
+        meta={
+            "url": f["url"],
+            "openalex_id": f["id"],
+            "license": f["license"],
+            **({"warnings": ["This paper has been retracted"]} if f["retracted"] else {}),
+        },
     )
 
 
@@ -598,7 +612,7 @@ def search_openalex(
             continue
         f = _extract_openalex_fields(work)
         lines.append(
-            f"{idx}. **{f['title']}** ({f['year']}, {f['cited_by_count']} citations, {f['venue']}, license: {f['license']})"
+            f"{idx}. **{f['title']}** ({'RETRACTED, ' if f['retracted'] else ''}{f['year']}, {f['cited_by_count']} citations, {f['venue']}, license: {f['license']})"
         )
         lines.append(f"   - Authors: {_format_authors(f['authors'])}")
         oa_part = f" | OA: {f['oa_url']}" if f["oa_url"] else ""

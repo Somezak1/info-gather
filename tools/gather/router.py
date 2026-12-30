@@ -201,7 +201,7 @@ def build_default_registry() -> dict[str, dict[str, Callable[..., AdapterResult]
         "scrapling_http": {
             "fetch": _wrap_fetch(
                 scrapling_cli,
-                "fetch_http",
+                "fetch_page",
                 pass_which=True,
                 is_installed=scrapling_probe,
             ),
@@ -915,6 +915,8 @@ class GatherRouter:
 
                 if mode == "fetch" and adapter_name in WEB_ADAPTERS and not last_meta.get("plain"):
                     warnings.extend(page_notices(res.content, adapter_name, target, "" if moved == "home" else final_url))
+                if last_meta.get("folded"):  # after the checks above: they judge what the page shows
+                    final_content = f"{final_content.rstrip()}\n\n{last_meta['folded']}\n"
 
                 rights_info = rights_mod.infer_channel_rights(channel, final_content, last_meta)
                 degraded = bool(warnings or partial_error is not None)

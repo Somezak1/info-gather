@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
 
-from tools.gather.adapters import http_basic
+from tools.gather.adapters import folded_parts, http_basic
 from tools.gather.adapters.base import (
     GARBLED_MIN,
     INTERSTITIAL_MARKERS as _INTERSTITIAL_MARKERS,
@@ -66,6 +66,11 @@ _RAW_PATH_RE = re.compile(r"/raw/", re.IGNORECASE)  # paste sites serve plain te
 def _looks_plain(url: str) -> bool:
     path = urlparse(url).path
     return bool(http_basic.PLAIN_FILE_RE.search(path) or _RAW_PATH_RE.search(path))
+
+
+_FOLDED_UNKNOWN = (
+    "Folded parts of the page (closed answers, other tabs), if any, are not included; `--via firecrawl_cli` keeps them."
+)
 
 
 def altered_note(cause: Any) -> list[str]:
@@ -374,6 +379,22 @@ def fetch_http(
     return res
 
 
+def fetch_page(url: str, cfg: dict[str, Any], **opts: Any) -> AdapterResult:
+    """`fetch_http` plus the folded parts of the page, which `--ai-targeted` removes together with real hidden junk."""
+    res = fetch_http(url, cfg, **opts)
+    if not res.ok or not opts.get("ai_targeted", cfg.get("ai_targeted", True)):
+        return res
+    if res.meta.get("plain") or res.meta.get("warnings"):  # a file, not a page
+        return res
+    html = http_basic.read_html(res.meta.get("final_url") or url, cfg)
+    text = folded_parts.folded_parts(html, res.content) if html else None
+    if text is None:
+        res.meta["folded"] = f"> {_FOLDED_UNKNOWN}"
+    elif text:
+        res.meta["folded"] = f"{folded_parts.HEADING}\n\n{text}"
+    return res
+
+
 def fetch_stealth(
     url: str,
     cfg: dict[str, Any],
@@ -432,4 +453,6 @@ def fetch_stealth(
     )
     if res.ok and is_converted_file(url, res.content):
         res.meta["warnings"] = altered_note("read through the browser")
+    elif res.ok and ai_targeted:
+        res.meta["folded"] = f"> {_FOLDED_UNKNOWN}"
     return res
