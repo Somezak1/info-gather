@@ -200,6 +200,7 @@ binary = "opencli"
 timeout_sec = 90
 max_concurrency = 1
 profile = "research"
+# Keep the shared tabs: with a new tab for each call, one note gave 10 comments instead of 20, without a word.
 site_slots = "xiaohongshu:1:4000-9000,twitter:1:3000-7000,douyin:1:4000-8000"
 fidelity = "high"
 # Strict read-only allowlist enforced by the OpenCLI adapter.

@@ -412,6 +412,12 @@ class TestNoSilentFaults(unittest.TestCase):
         self.assertEqual(seen[0][-2:], ["--site-session", "ephemeral"])
         self.assertFalse([cmd for cmd in seen[1:] if "--site-session" in cmd])
 
+    def test_warnings_printed_by_opencli_are_passed_on(self) -> None:
+        partial = "⚠  xiaohongshu/comments: loaded 10 of 20 requested top-level comments while more comments remain (hasMore=true)."
+        reply = _proc(json.dumps([{"title": "t", "text": "t"}]), f"{partial}\n\n  Update available: v2.1.0 → v2.2.0\n")
+        env = self._router(opencli=_opencli(search=reply)).run_search("x", "q")
+        self.assertEqual(env["warnings"], [partial.lstrip("⚠ ")])
+
     def test_error_bodies_sent_as_success_are_failures(self) -> None:
         for body, code in (
             ({"ok": True, "data": {"code": 429, "msg": "slow down"}}, "RISK_CONTROL"),

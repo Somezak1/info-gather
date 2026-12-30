@@ -159,7 +159,7 @@ gather prune --days 7 --scope audio
 
 - **`opencli` 超时与 `SESSION_BUSY`**：`x` / `xiaohongshu` 通过 `OPENCLI_SITE_SLOTS` 串行复用浏览器槽位。若单次请求超时，`gather` 会先向子进程组发送 `SIGTERM` 再 `SIGKILL` 清理残留进程，并在错误 JSON 中返回 `hint` 与 `retry_after_sec`（约 45s，对应 OpenCLI 守护进程租约 TTL）。若后续请求仍报 `SESSION_BUSY`，可先等待 ~45s 重试，或在确认无其他并发抓取时执行 `opencli daemon status` / `opencli daemon restart`（注意会重启全部站点会话）。
 - **`opencli` 请固定用 2.1.0**：`npm install -g @jackwener/opencli@2.1.0 && opencli daemon restart`。2026-12-29 实测：2.0.3 的小红书搜索经常失败；2.2.0 只要结果里夹着一条它不认识的内容（如广告），就让整次 X / B站搜索失败。升降级会删掉下面的抖音评论扩展，装完要重新复制。
-- **小红书搜索每次都用全新标签页**：`opencli` 不会重新加载网址没变的标签页，页面一旦没加载完整，之后的搜索会一直失败；笔记与评论仍复用同一标签页。
+- **小红书搜索每次都用全新标签页**：`opencli` 不会重新加载网址没变的标签页，页面一旦没加载完整，之后的搜索会一直失败；笔记与评论仍复用同一标签页，因为实测换成新标签页时，有的笔记只取到一半评论，而且没有提示。
 - **抖音评论扩展**：OpenCLI 2.1.0 官方未内置 `douyin comments`，本仓库提供了只读扩展 [tools/gather/opencli_extras/douyin/comments.js](../tools/gather/opencli_extras/douyin/comments.js) 并已同步至 `~/.opencli/clis/douyin/comments.js`（不遮蔽官方 `detail`/`search`）。换机或重装后执行 `mkdir -p ~/.opencli/clis/douyin && cp tools/gather/opencli_extras/douyin/comments.js ~/.opencli/clis/douyin/comments.js` 即可恢复。
 - **可选安装 `bsk`（`Tencent/BrowserSkill`）**：已安装时可通过 `gather fetch "<url>" --via bsk` 调用 `bsk open --no-focus` 抓取渲染后的页面快照（抓取完成后自动 `bsk close` 释放标签页；遇登录/验证码则保留会话供人工处理）：
   ```bash

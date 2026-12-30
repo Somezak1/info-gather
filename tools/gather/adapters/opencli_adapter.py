@@ -706,8 +706,11 @@ def run_command(
             duration_ms=_elapsed_ms(started_at),
             meta=out_meta,
         )
-    if isinstance(payload, dict) and isinstance(payload.get("warnings"), list) and payload["warnings"]:
-        out_meta["warnings"] = [str(note)[:200] for note in payload["warnings"]]
+    told = payload.get("warnings") if isinstance(payload, dict) else None
+    # OpenCLI also prints warnings beside the reply, e.g. that only a part of the comments was loaded.
+    printed = [line.lstrip("⚠ ") for line in stderr.splitlines() if line.startswith("⚠")]
+    if notes := [*(told if isinstance(told, list) else []), *printed]:
+        out_meta["warnings"] = [str(note)[:200] for note in notes]
 
     return AdapterResult(
         ok=True,
