@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-VALID_PRUNE_SCOPES = ("audio", "video", "media", "out", "traces", "all")
+VALID_PRUNE_SCOPES = ("audio", "video", "images", "media", "out", "traces", "all")
 _PRUNE_SAMPLE_LIMIT = 20
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
@@ -195,6 +195,8 @@ def prune_storage(
         roots.append(base / "audio")
     if norm_scope in ("video", "all"):
         roots.append(base / "video")
+    if norm_scope in ("images", "all"):
+        roots.append(base / "images")
     if norm_scope == "media":
         roots.append(base / "media")
     if norm_scope == "traces":

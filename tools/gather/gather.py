@@ -482,6 +482,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Include optional sections (e.g. comments)",
     )
     p_fetch.add_argument(
+        "--images",
+        action="store_true",
+        help="Save the pictures of a Xiaohongshu note and list the files",
+    )
+    p_fetch.add_argument(
         "--audio",
         action="store_true",
         help="Download audio (yt-dlp; supports bili/yt/x/xhs/douyin)",
@@ -974,6 +979,7 @@ def main(argv: list[str] | None = None) -> int:
             channel=args.channel,
             via=args.via,
             include_comments=(args.include == "comments"),
+            images=args.images,
             audio=args.audio,
             video=args.video,
             max_height=args.max_height,

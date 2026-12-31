@@ -99,13 +99,14 @@ gather doctor
 | 查看渠道预设 | `gather presets` | 查看默认必查（`x`, `github`, `douyin`）与预设组合 |
 | 抓取单个链接 | `gather fetch "<url>"` | 自动识别域名并按 `routing.toml` 逐级降级抓取（换了替补工具、或某一步出错时标 `degraded: true`；网页或来源本身的情况只写进 `warnings`，两样都要看）；网页打开了但自己写着“不存在 / 要登录 / 只给一部分”、只有论文摘要或几乎没有文字时，`warnings` 会引用原句提醒；X 长文章会连正文一起抓；网页里折叠的内容（问答答案、其他标签页、对比表）附在文件末尾；GitHub 的 `/pull/N/files`、`/commit/…`、`/compare/…` 返回带增删标记的原始 diff |
 | 带评论 / 下载音频 | `gather fetch "<url>" --include comments --audio` | 支持平台（含 B站 / YouTube / 小红书 / 抖音）抓正文+评论；要了评论却没取到（接口报错、平台不支持或评论区关闭）都会写入 `warnings`；只取到前 20 条时正文会写明 |
+| 小红书笔记的图片 | `gather fetch "<url>" --images` | 默认只有文字；加上后图片按笔记里的顺序存到 `data/gather/images/`，路径列在文件开头，由 Agent 逐张打开看；多访问一次页面，约慢 30 秒（主要是防风控的间隔）；没存成的图会写明是第几张；笔记里有视频时会提醒，视频不保留；其他平台会直接报错 |
 | 视频字幕优先 + ASR 转写 | `gather fetch "<url>" --asr [qwen\|scribe\|gemini]` | 默认 `qwen`；**先探 `.vtt`/`.srt` 字幕、无字幕再下音频**；支持 `--force-asr`、`--diarize`、`--cleanup-audio` |
 | 低清视频 / 片段裁切（多模态直看） | `gather fetch "<url>" --video [--clip 00:30-01:45]` | 受 `[adapters.video]` 时长/分辨率/体积阈值保护（默认 ≤5m 短 / 5–15m 先文后画 / ≤480p / ≤50MB）；返回 `media_mode` 回执 |
 | 学术论文检索 / 读取 | `gather search arxiv\|openalex\|academic "<q>"` | 免费免登录；`gather fetch` 支持 `arxiv.org/{abs,pdf,html}/...`、`openalex.org/W...`、`doi.org/...`，返回元数据和摘要；arXiv 全文用 `gather fetch https://arxiv.org/html/<id> --via scrapling_http` |
 | 公开协议素材检索 | `gather search media "<q>" [--media-type image\|video]` | 默认过滤非自由/未核实协议（`wikimedia` / `nasa` / `internet_archive` 免 key，可选 `pexels`） |
 | 版权受控素材下载 | `gather asset "<url>" --source <s> --license "<lic>"` | 流式下载限体积并生成 `.meta.json` 版权卡；**拦截私人博主域名**进入可复用库（除非显式加 `--reference-only` 单独隔离） |
 | 本地音视频独立转写 | `gather transcribe "<file>" [--asr qwen\|scribe\|gemini]` | 转写任意本地音视频并落盘 Markdown；`--cleanup-audio` 仅允许删除 `data/gather/audio/` 内缓存 |
-| 清理历史缓存 | `gather prune --days 7 [--scope audio\|video\|media\|out\|traces\|all] [--dry-run]` | 默认清 `audio/`；`all` 清 `audio` + `video` + `out`（**不误删 `media/` 与 `traces/`**，需显式指定） |
+| 清理历史缓存 | `gather prune --days 7 [--scope audio\|video\|images\|media\|out\|traces\|all] [--dry-run]` | 默认清 `audio/`；`all` 清 `audio` + `video` + `images` + `out`（**不误删 `media/` 与 `traces/`**，需显式指定） |
 | 单次指定适配器 | `gather fetch "<url>" --via scrapling_stealth` | 临时绕过默认顺序（受无头浏览器并发上限保护，默认 1） |
 | 平台搜索 | `gather search x "agent sandbox" --limit 10` | 支持 `x` / `github` / `douyin` / `arxiv` / `openalex` / `academic` / `media` / `youtube` / `bilibili` / `xiaohongshu` / `zhihu` / `web` |
 | 查看风控冷却 | `gather cooldown --status` | 查看哪些渠道正在熔断冷却中 |
@@ -152,7 +153,7 @@ gather prune --days 7 --scope audio
 - **静音处切片**：长音频超过单段上限（`qwen` 默认 240s）时，会先用 `ffmpeg silencedetect` 查找停顿中点并通过 `-segment_times` 切分，避免把词语从中间劈断；若未检测到合适静音段或探测失败，自动回退固定时长切片。
 - **失败保留音频 & 显式报错**：`--cleanup-audio` 仅在 ASR 成功（`ok` / `no_speech`）后删除 `data/gather/audio/` 下的 `.m4a`，并在 Markdown 中标记 `- Audio: (cleaned: <文件名>)`；瞬时 TLS/网络抖动及 429/5xx 最多尝试 3 次；若仍失败则外层返回 `"ok": false`（`error.code: "ASR_FAILED"`），同时保留正文 Markdown 与原音频以便用 `gather transcribe` 重试。
 - **独立转写保护**：`gather transcribe --cleanup-audio` 只会删除位于 `data/gather/audio/` 目录内的缓存文件，遇到外部路径会跳过删除并写入 `warnings`。
-- **费用与视频处理方式回执**：YouTube / B站 / 抖音和带视频的 X 帖子，每次 `fetch` 都会在 JSON、`runs.jsonl` 和 Markdown 写入 `media_mode`（`直看视频` / `先文后画` / `仅看原生字幕` / `仅看ASR转写` / `仅看元数据` + 时长/体积或片段/原因）；小红书的返回里没有类型字段，未加 `--asr` / `--video` 时不标注，由 Agent 说明；`gather review --days 14 --format md` 会附带 `## By Mode & Fidelity`、`## High-Failure Domains`、`## Video Processing Modes`、`## Suggested routing.toml Changes` 与 `## ASR Summary`。
+- **费用与视频处理方式回执**：YouTube / B站 / 抖音和带视频的 X 帖子，每次 `fetch` 都会在 JSON、`runs.jsonl` 和 Markdown 写入 `media_mode`（`直看视频` / `先文后画` / `仅看原生字幕` / `仅看ASR转写` / `仅看元数据` + 时长/体积或片段/原因）；小红书的返回里没有类型字段，未加 `--asr` / `--video` 时不标注（加 `--images` 会提醒笔记里有视频），由 Agent 说明；`gather review --days 14 --format md` 会附带 `## By Mode & Fidelity`、`## High-Failure Domains`、`## Video Processing Modes`、`## Suggested routing.toml Changes` 与 `## ASR Summary`。
 - **自动复盘提醒**：累计新增达到 `[review].remind_every_runs`（默认 50 次）或单渠道连续失败/降级达到 `remind_consecutive_issues`（默认 3 次）时，stdout JSON 会附带 `review_suggested` 提醒字段，Agent 收尾时自己跑一次复盘并最多汇报 3 条；执行一次 `gather review` 后自动清零（加 `--no-mark` 仅查看不清零）。
 
 ### 4. 常见问题与可选组件

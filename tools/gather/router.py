@@ -904,6 +904,9 @@ class GatherRouter:
                         else f"{adapter_name} cannot fetch comments separately; only those in the page text, if any, are included"
                     )
 
+                if (run_params or {}).get("images") and adapter_name != "opencli":
+                    warnings.append(f"{adapter_name} cannot save the pictures of the note")
+
                 # Up to here a tool failed or lost something; what follows is about the page or the source itself.
                 degraded = bool(warnings or partial_error is not None)
                 warnings.extend(last_meta.get("notes") or [])
@@ -1218,6 +1221,7 @@ class GatherRouter:
         channel: str | None = None,
         via: str | None = None,
         include_comments: bool = False,
+        images: bool = False,
         audio: bool = False,
         video: bool = False,
         max_height: int | None = None,
@@ -1272,6 +1276,20 @@ class GatherRouter:
             else:
                 configured_chain = []
 
+        if images and resolved_channel != "xiaohongshu":
+            return self._fail_envelope(
+                run_id=make_run_id(),
+                mode="fetch",
+                channel=resolved_channel,
+                target=url,
+                attempts=[],
+                status="failed",
+                action_required=None,
+                error={"code": ErrorCode.EXEC_ERROR.value, "message": "--images only works for Xiaohongshu notes"},
+                params={"images": True},
+                task_id=task_id,
+            )
+
         rate_limit = self.policy.get("channels", {}).get(resolved_channel, {}).get("rate_limit")
 
         def _invoke(
@@ -1288,6 +1306,8 @@ class GatherRouter:
                 fetch_opts["audio_dir"] = (
                     self.data_dir / "audio" / date_dir_from_run_id(run_id)
                 )
+            if images and adapter_name == "opencli":
+                fetch_opts["images_dir"] = self.data_dir / "images" / date_dir_from_run_id(run_id) / run_id
             if adapter_name == "opencli" and isinstance(rate_limit, dict):
                 min_i = float(rate_limit.get("min_interval_sec", 0.0))
                 max_i = float(rate_limit.get("max_interval_sec", min_i))
@@ -1483,6 +1503,8 @@ class GatherRouter:
         fetch_params: dict[str, Any] = {}
         if include_comments:
             fetch_params["include"] = "comments"
+        if images:
+            fetch_params["images"] = True
         if audio:
             fetch_params["audio"] = True
         if video:

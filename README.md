@@ -53,7 +53,7 @@
 | **web** | 公开网页 | 先轻后重逐级抓取，支持按域名覆盖路由 | `scrapling_http` → `http_basic` → `scrapling_stealth` → `firecrawl_cli` → `bsk_handoff` | 零 Key（Firecrawl 可选） | `reference_only` |
 | **youtube** | 视频/字幕 | 搜索、原声字幕优先、低清视频/片段抓取、ASR 转写 | `ytdlp` | 零 Key（可选 Cookie） | `reference_only` |
 | **bilibili** | 视频/字幕 | 搜视频、抓 `.srt`/`.vtt` 字幕、评论与音频转写 | `ytdlp` / `opencli` | 专属 Chrome / 可选 Cookie | `reference_only` |
-| **xiaohongshu** | 中文实战 | 搜笔记、读正文与评论、URL 规范化抽音频 | `opencli` → `bsk_handoff` | 专属 Chrome 登录态 | `reference_only` |
+| **xiaohongshu** | 中文实战 | 搜笔记、读正文、图片与评论、URL 规范化抽音频 | `opencli` → `bsk_handoff` | 专属 Chrome 登录态 | `reference_only` |
 | **zhihu** | 深度长文 | 搜问答/文章；专栏域名自动直连隐身浏览器 | `opencli` → `scrapling_stealth` → `bsk_handoff` | 专属 Chrome 登录态 | `reference_only` |
 
 ---

@@ -208,6 +208,7 @@ read_only_verbs = [
   "search",
   "note",
   "comments",
+  "download",
   "ranking",
   "subtitle",
   "summary",

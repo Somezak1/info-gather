@@ -34,6 +34,7 @@ from tools.gather.adapters.base import AdapterResult, ErrorCode
 from tools.gather.config import load_policy
 from tools.gather.guard import RateGuard
 from tools.gather.router import GatherRouter
+from tools.gather.storage import prune_storage
 from tools.gather.telemetry import summarize_review
 
 PAGE = "word " * 200
@@ -236,6 +237,89 @@ class TestNoSilentFaults(unittest.TestCase):
         self.assertNotIn("warnings", env)  # a file is what it is
 
     # --- less than asked -----------------------------------------------------------------
+
+    def _note(self, items: list[dict], seen: list | None = None, comments: list | None = None, told: str = ""):
+        """OpenCLI with one Xiaohongshu note; its `download` saves the files like the real one."""
+
+        def run(cmd, **_):
+            verb = cmd[cmd.index("xiaohongshu") + 1]
+            if seen is not None:
+                seen.append(verb)
+            if verb == "comments":
+                return _json(comments)
+            if verb == "note":
+                return _json([{"field": "title", "value": "t"}])
+            folder = Path(cmd[cmd.index("--output") + 1]) / "n1"
+            folder.mkdir(parents=True)
+            for item in items:
+                if item["status"] == "success":
+                    (folder / f"n1_{item['index']}.{'jpg' if item['type'] == 'image' else 'mp4'}").write_bytes(b"x")
+            return _proc(json.dumps({"ok": True, "data": items}), stderr=f"  downloading 100%\n{told}")
+
+        return lambda ch, url, cfg, **o: opencli_adapter.fetch(ch, url, cfg, runner=run, which=_which, **o)
+
+    def test_pictures_of_a_note_are_saved_and_listed_in_order(self) -> None:
+        items = [{"index": i, "type": "image", "status": "success", "size": "1 KB"} for i in range(1, 12)]
+        seen: list = []
+        router = self._router(opencli=self._note(items, seen, comments=[{"text": "c"}]))
+        env = router.run_fetch(NOTE, include_comments=True, images=True)
+        self.assertNotIn("warnings", env)
+        listed = re.findall(r"(?m)^\d+\. (/.*)$", self._text(env))
+        self.assertEqual([Path(p).name for p in listed], [f"n1_{i}.jpg" for i in range(1, 12)])
+        self.assertTrue(all(Path(p).is_file() for p in listed))
+        self.assertNotIn("Text only", self._text(env))
+        self.assertIn("## Comments", self._text(env))
+
+        seen.clear()
+        env = router.run_fetch(NOTE)
+        self.assertEqual(seen, ["note"])  # pictures cost a call and time: only on request
+        self.assertIn("`--images`", self._text(env))
+
+        old = Path(listed[0])
+        self.assertEqual(prune_storage(self.dir, days=0, scope="images")["deleted_files"], 11)
+        self.assertFalse(old.exists())
+
+    def test_missing_pictures_and_videos_are_named(self) -> None:
+        ok = {"index": 1, "type": "image", "status": "success", "size": "1 KB"}
+        lost = {"index": 2, "type": "image", "status": "failed", "size": "HTTP 403"}
+        env = self._router(opencli=self._note([ok, lost], told="⚠ page loaded partly\n")).run_fetch(NOTE, images=True)
+        self.assertWarns_(env, "page loaded partly")
+        self.assertWarns_(env, "1 of 2 pictures could not be saved: number 2 (HTTP 403)")
+        self.assertIn("n1_1.jpg", self._text(env))
+
+        env = self._router(opencli=self._note([{**lost, "index": 1}])).run_fetch(NOTE, images=True)
+        self.assertWarns_(env, "1 of 1 pictures could not be saved")
+        self.assertIn("Text only", self._text(env))
+
+        film = {"index": 1, "type": "video", "status": "success", "size": "90 MB"}
+        env = self._router(opencli=self._note([film, {**ok, "index": 2}])).run_fetch(NOTE, images=True)
+        self.assertWarns_(env, "The note contains a video")
+        self.assertNotIn("degraded", env)
+        self.assertIn("n1_2.jpg", self._text(env))
+        self.assertEqual(list(self.dir.rglob("*.mp4")), [])
+
+        note = _json([{"field": "title", "value": "t"}])
+        broken = lambda ch, url, cfg, images_dir, **_: opencli_adapter.fetch(
+            ch, url, cfg, images_dir=images_dir, which=_which,
+            runner=lambda cmd, **_: note if "note" in cmd else _proc(stderr="boom", returncode=1),
+        )
+        self.assertWarns_(self._router(opencli=broken).run_fetch(NOTE, images=True), "pictures could not be saved: boom")
+
+    def test_pictures_are_refused_where_they_cannot_be_saved(self) -> None:
+        env = self._router(scrapling_http=_scrapling(PAGE)).run_fetch("https://e.org/a", images=True)
+        self.assertFalse(env["ok"])
+        self.assertIn("only works for Xiaohongshu", env["error"]["message"])
+        page = lambda *a, **k: AdapterResult(True, "bsk", PAGE, ErrorCode.OK)
+        self.assertWarns_(self._router(bsk=page).run_fetch(NOTE, images=True, via="bsk"), "bsk cannot save the pictures")
+
+    def test_no_pictures_are_requested_during_a_cooldown(self) -> None:
+        def risky(cmd, **_):
+            self.assertIn("note", cmd, "the platform was called again during a cooldown")
+            router.guard.trip_cooldown("xiaohongshu", 60, "risk")
+            return _json([{"field": "title", "value": "t"}])
+
+        router = self._router(opencli=lambda ch, url, cfg, **o: opencli_adapter.fetch(ch, url, cfg, runner=risky, which=_which, **o))
+        self.assertWarns_(router.run_fetch(NOTE, images=True), "pictures could not be saved: the channel went into cooldown")
 
     def test_requested_comments_that_did_not_come_are_named(self) -> None:
         note = _json([{"field": "title", "value": "t"}])

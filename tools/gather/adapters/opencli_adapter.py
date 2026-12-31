@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import time
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 from tools.gather.adapters.base import (
@@ -33,6 +34,7 @@ DEFAULT_READ_ONLY_VERBS = frozenset(
         "search",
         "note",
         "comments",
+        "download",
         "ranking",
         "subtitle",
         "summary",
@@ -109,7 +111,8 @@ _TERMINATE_GRACE_SEC = DEFAULT_TERMINATE_GRACE_SEC
 _DEFAULT_ITEMS = {"comments": 20, "thread": 50}
 # OpenCLI drops these without a word.
 _LEFT_OUT = {
-    "note": "Text only: the pictures or the video of the note are not included, and many notes say the main thing there.",
+    "note": "Text only: the pictures or the video of the note are not included, and many notes say the main thing there. "
+    "`--images` saves the pictures.",
     "answer-detail": "Text only: pictures in the answer, if any, are not included.",
     "article": "Code blocks, embedded posts and link addresses, if any, are not included; `--via bsk` shows them.",
     "comments": "Replies under a comment are not included.",
@@ -687,6 +690,8 @@ def run_command(
         markdown = f"> {_LEFT_OUT[norm_verb]}\n\n{markdown}"
 
     out_meta: dict[str, Any] = {"channel": channel, "site": site, "verb": norm_verb}
+    if norm_verb == "download":
+        out_meta["records"] = records
     if norm_verb == "search" and payload is not None:
         target_node = payload.get("data", payload) if isinstance(payload, dict) else payload
         if isinstance(target_node, list):
@@ -727,6 +732,7 @@ def fetch(
     url: str,
     cfg: dict[str, Any],
     include_comments: bool = False,
+    images_dir: Path | None = None,
     before_next_call_fn: Any = None,
     runner: Any = subprocess.run,
     which: Any = shutil.which,
@@ -791,6 +797,8 @@ def fetch(
         )
     if primary.ok and primary_verb == "thread" and _is_bare_link_post(primary.content, url):
         return _add_article(channel, url, cfg, primary, before_next_call_fn, runner, which)
+    if primary.ok and images_dir is not None and primary_verb == "note":
+        primary = _add_pictures(channel, url, cfg, primary, images_dir, before_next_call_fn, runner, which)
     if not primary.ok or not (include_comments and supports_comments):
         return primary
 
@@ -829,6 +837,53 @@ def fetch(
         duration_ms=primary.duration_ms + comments_res.duration_ms,
         meta=merged_meta,
     )
+
+
+def _add_pictures(
+    channel: str,
+    url: str,
+    cfg: dict[str, Any],
+    note: AdapterResult,
+    images_dir: Path,
+    before_next_call_fn: Any,
+    runner: Any,
+    which: Any,
+) -> AdapterResult:
+    """Save the pictures of a Xiaohongshu note and list the files above its text, in the order of the note."""
+    folder = Path(images_dir).resolve()
+    warnings = note.meta.setdefault("warnings", [])
+    if callable(before_next_call_fn) and before_next_call_fn() is False:
+        warnings.append("The pictures could not be saved: the channel went into cooldown while waiting")
+        return note
+    res = run_command(channel, "download", [url, "--output", str(folder)], cfg, runner=runner, which=which)
+    if res.error_code in (ErrorCode.RISK_CONTROL, ErrorCode.AUTH_REQUIRED):
+        return res
+    warnings.extend(res.meta.get("warnings", []))
+    if not res.ok:
+        warnings.append(f"The pictures could not be saved: {str(res.error_message)[:200]}")
+        return note
+
+    saved: list[Path] = []
+    failed: list[str] = []
+    pictures = [item for item in res.meta["records"] if item.get("type") == "image"]
+    for number, item in enumerate(pictures, start=1):
+        # OpenCLI answers with numbers, not names: <note id>/<note id>_<index>.jpg
+        if item.get("status") == "success" and (found := next(folder.glob(f"*/*_{item['index']}.jpg"), None)):
+            saved.append(found)
+        else:
+            failed.append(f"number {number} ({str(item.get('size'))[:80]})")
+    if failed:
+        warnings.append(f"{len(failed)} of {len(pictures)} pictures could not be saved: {', '.join(failed)}")
+    if len(pictures) < len(res.meta["records"]):
+        for film in folder.glob("*/*.mp4"):  # OpenCLI cannot leave it out, and it can be large
+            film.unlink()
+        note.meta["notes"] = ["The note contains a video, which `--images` does not keep: use `--asr` or `--video`"]
+    if saved:
+        listing = "\n".join(f"{number}. {path}" for number, path in enumerate(saved, start=1))
+        head = f"> Pictures of the note, in its order. Open each file: many notes say the main thing there.\n\n{listing}"
+        note.content = note.content.replace(f"> {_LEFT_OUT['note']}", head, 1)
+    note.duration_ms += res.duration_ms
+    return note
 
 
 def _is_bare_link_post(thread: str, url: str) -> bool:
