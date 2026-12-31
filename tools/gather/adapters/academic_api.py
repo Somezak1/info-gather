@@ -345,6 +345,17 @@ def search_arxiv(
         if err_res is not None:
             return err_res
         relaxed = bool(papers)
+    missed_title = ""
+    if fallback_expr is not None and '"' not in q:
+        # arXiv ranks by single words: a well-known paper came 13th, 32nd or not at all for its own title.
+        plain = lambda title: re.sub(r"[\W_]+", " ", title).strip().lower()
+        titled, title_err = _query_atom(f'ti:"{q}"')
+        if title_err is not None:
+            missed_title = "The check for a paper with exactly this title failed; search again with the title in quotes"
+        exact = [p for p in titled or [] if plain(p["title"]) == plain(q)]
+        if exact:
+            relaxed = False
+            papers = exact + [p for p in papers if p["id"] not in {e["id"] for e in exact}]
     if not papers:
         return AdapterResult(
             ok=False,
@@ -369,6 +380,8 @@ def search_arxiv(
     if relaxed:
         out_meta["relaxed_query"] = True
         out_meta["warnings"] = [loose_note]
+    if missed_title:
+        out_meta["warnings"] = [*out_meta.get("warnings", []), missed_title]
     return AdapterResult(
         ok=True,
         adapter="arxiv",

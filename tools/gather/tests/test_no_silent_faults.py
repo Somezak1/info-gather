@@ -9,6 +9,7 @@ import base64
 import io
 import json
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -558,6 +559,17 @@ class TestNoSilentFaults(unittest.TestCase):
         for page in ("pull/12", "pull/12/commits", "commits/main", "issues/12", "releases"):
             http_basic.fetch(base + page, {}, opener=opener)
             self.assertEqual(asked[-1], base + page)
+
+    def test_paper_is_found_by_its_exact_title(self) -> None:
+        entry = lambda n, title: f"<entry><id>http://arxiv.org/abs/{n}v1</id><title>{title}</title><summary>S</summary></entry>"
+        feed = lambda *entries: (200, {}, f'<feed xmlns="http://www.w3.org/2005/Atom">{"".join(entries)}</feed>'.encode())
+        others = entry("1908.00001", "Is All Attention Needed"), entry("1706.00001", "Attention Is All You Need")
+        by_title = {"answer": feed(entry("1706.00001", "Attention Is All\n You Need"), entry("2501.00001", "Not All Attention Is All You Need"))}
+        reply = lambda url, *_: by_title["answer"] if "ti%3A" in url else feed(*others)
+        search = lambda: academic_api.search_arxiv("attention is all you need", 5, {}, requester=reply)
+        self.assertEqual(re.findall(r"(?m)^\d\. .*?`(\S+?)v1`", search().content), ["1706.00001", "1908.00001"])
+        by_title["answer"] = (503, {}, b"busy")
+        self.assertIn("exactly this title failed", search().meta["warnings"][0])
 
     def test_abstract_and_retraction_are_named(self) -> None:
         atom = (
